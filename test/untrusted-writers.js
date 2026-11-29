@@ -93,7 +93,8 @@ async function idleHeadRoom(
     delayTrust = false,
     watcher = false,
     headTips = 1,
-    late = false
+    late = false,
+    isolatedHead = false
   } = {}
 ) {
   const admin = await create(t)
@@ -140,9 +141,15 @@ async function idleHeadRoom(
     mostRecentTrusted: () => null
   })
 
-  // boot on both heads before the resident learns the source
-  await replicateAndSync(admin, resident, seed)
-  await replicateAndSync(admin, head, seed)
+  // boot on both heads before the resident learns the source. an isolated head
+  // syncs first, so it never learns the resident branch a later stamp would link
+  if (isolatedHead) {
+    await replicateAndSync(admin, head, seed)
+    await replicateAndSync(admin, resident, seed)
+  } else {
+    await replicateAndSync(admin, resident, seed)
+    await replicateAndSync(admin, head, seed)
+  }
   await seed.close()
 
   let release = null
@@ -1515,6 +1522,77 @@ test('untrusted-writers - a candidate read with no head frees its voucher', asyn
   t.is(await length(reader, sourceKey), 1, 'the refused dependency took the freed slot')
   t.absent(reader.writers.get(headKey), 'the settled read freed its voucher')
   t.ok(reader.writers.size <= cap, 'the cap is respected')
+})
+
+// a trusted stamp admits a small-gap candidate through add(): legitimate, but
+// it leaves the reader above the cap once the candidate is stale. the refused
+// dependency then needs every idle head it frees to get back under the cap
+test('untrusted-writers - a stale candidate above the cap makes room for a refusal', async function (t) {
+  const { admin, head, resident, source, target, reader, trustStarted, armTrust, releaseTrust } =
+    await idleHeadRoom(t, { delayTrust: true, isolatedHead: true })
+  const writers = reader.writers
+  const cap = writers.maxUntrustedWriters
+  const headKey = head.local.key
+  const residentKey = resident.local.key
+  const sourceKey = source.local.key
+  const targetKey = target.local.key
+
+  t.absent(writers.get(targetKey), 'the stamped target is untracked at boot')
+  await target.append(encode({ from: 'target', n: 1 }))
+  head.trusted.hooks.mostRecentTrusted = () => ({ key: targetKey, length: target.local.length })
+  await head.append(encode({ from: 'head', n: 2 }))
+
+  // the lookup stays pending while the resident links the source
+  armTrust()
+  connect(t, admin, head, reader)
+  await t.execution(trustStarted, 'the head looked up the stamped key')
+  await waitFor(async () => (await length(reader, headKey)) === 2, { timeout: 5000, interval: 25 })
+
+  connect(t, resident, source, reader)
+  await waitFor(() => refusedSource(reader, sourceKey), { timeout: 5000, interval: 25 })
+  t.is(writers.size, cap, 'the reader was exactly at the cap when it refused')
+
+  releaseTrust()
+
+  // add() admits the candidate past the cap. its read is held until the target
+  // connects, so the over-cap state is stable
+  await waitFor(() => writers.get(targetKey) !== null, { timeout: 5000, interval: 25 })
+  t.ok(writers.size > cap, 'the trusted admission took the reader above the cap')
+
+  connect(t, target, reader)
+  await waitFor(async () => (await length(reader, targetKey)) === target.local.length, {
+    timeout: 5000,
+    interval: 25
+  })
+  t.is(await length(reader, targetKey), target.local.length, 'the small-gap candidate applied')
+
+  // on unchanged code the refused dependency stays starved above the cap
+  await waitFor(
+    async () =>
+      (await length(reader, sourceKey)) === 1 && (await length(reader, residentKey)) === 2,
+    { timeout: 5000, interval: 25 }
+  )
+
+  t.is(await length(reader, sourceKey), 1, 'the refused dependency applied')
+  t.is(await length(reader, residentKey), 2, 'its dependent converged')
+  t.is(writers.maxUntrustedWriters, cap, 'the cap was not raised')
+  t.ok(writers.size <= cap, 'the cap is respected')
+  t.is(await reader.isLocalTrusted(), false, 'the reader stayed untrusted')
+
+  // only heads still in the system keep coordinates to advertise. an
+  // undo/replay can hide a head for a few turns, so settle before checking
+  await reader.updated()
+
+  const advertised = advertisedIds(reader)
+  t.absent(writers.get(headKey), 'the idle head session was released')
+  t.absent(writers.get(targetKey), 'the stale candidate session was released')
+  for (const key of [headKey, targetKey]) {
+    t.is(
+      advertised.includes(hex(key)),
+      reader.system.isHead(key),
+      'a retired head is advertised exactly while it is a logical head'
+    )
+  }
 })
 
 // an untrusted reader at its cap: the local writer plus idle external heads
