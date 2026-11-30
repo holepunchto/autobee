@@ -344,3 +344,106 @@ test('wakeup - handle malicious wakeup', async function (t) {
     'autobase keeps processing writes after a bad writer'
   )
 })
+
+// the author's Writer is gone and not a head, but the coordinate the landing
+// reached is still what a new peer, or one already connected, has to hear
+test('wakeup - a landed head is announced after its writer is gone', async function (t) {
+  let trusted = null
+
+  const admin = await create(t)
+  const target = await create(t, admin.key)
+  const sender = await create(t, admin.key, {
+    isTrusted: (key) => trusted !== null && b4a.equals(key, trusted)
+  })
+
+  trusted = target.local.key
+
+  await admin.append(encode({ addWriter: target.local.id, weight: 1 }))
+  await replicateAndSync(admin, target)
+  await replicateAndSync(admin, sender)
+
+  // connected before the landing: the landing itself has to push the head
+  const watcher = await wakeupPeer(t, sender)
+
+  for (let i = 0; i < 40; i++) await target.append(encode({ target: i }))
+
+  const key = target.local.key
+  const length = target.local.length
+
+  const targetSender = replicate(target, sender)
+
+  await t.execution(
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('no fast-forward')), 10_000)
+      sender.once('move-to', () => {
+        clearTimeout(timer)
+        resolve()
+      })
+    }),
+    'the sender landed on the target'
+  )
+
+  await targetSender()
+
+  await waitFor(() => watcher.announces.some((hint) => b4a.equals(hint.key, key)))
+  t.is(findAnnounce(watcher, key).length, length, 'the connected peer heard the exact landing')
+
+  const writer = sender.writers.get(key)
+  t.ok(writer, 'the landed writer is still open')
+  await writer.close()
+  t.absent(sender.writers.get(key), 'the landed writer is gone')
+  t.absent(
+    [...sender.writers.heads()].some((core) => b4a.equals(core.key, key)),
+    'its head is gone too'
+  )
+
+  // a peer that becomes active now gets the cached coordinate from the lookup
+  const fresh = await wakeupPeer(t, sender)
+  fresh.session.lookup(fresh.peer)
+
+  await waitFor(() => fresh.announces.some((hint) => b4a.equals(hint.key, key)))
+  t.is(findAnnounce(fresh, key).length, length, 'the new peer heard the exact landing')
+})
+
+async function wakeupPeer(t, auto) {
+  const store = new Corestore(await t.tmp(), { manifestVersion: 2 })
+  t.teardown(() => store.close())
+
+  const a = auto.replicate(false)
+  const b = store.replicate(true)
+  a.pipe(b).pipe(a)
+  t.teardown(() => {
+    a.destroy()
+    b.destroy()
+  })
+
+  const wakeup = new ProtomuxWakeup()
+  t.teardown(() => wakeup.destroy())
+  wakeup.addStream(b)
+
+  const announces = []
+  let peer = null
+  let onactive = null
+
+  const session = wakeup.session(auto.wakeupCapability.key, {
+    discoveryKey: auto.wakeupCapability.discoveryKey,
+    onpeeractive(p) {
+      peer = p
+      if (onactive !== null) onactive(p)
+    },
+    onannounce(hints) {
+      announces.push(...hints)
+    }
+  })
+
+  await new Promise((resolve) => {
+    if (peer !== null) resolve()
+    else onactive = resolve
+  })
+
+  return { store, session, announces, peer }
+}
+
+function findAnnounce(peer, key) {
+  return peer.announces.find((hint) => b4a.equals(hint.key, key))
+}

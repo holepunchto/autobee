@@ -1678,6 +1678,9 @@ module.exports = class Autobee extends ReadyResource {
 
     const { head, version } = ff.inflated
 
+    // the exact oplog coordinate, before the landing cleans its candidate up
+    const reached = { key: ff.key, length: ff.inflated.length }
+
     const isRemap =
       this.system.version < MAPPED_AUTOBEE_VERSION && version >= MAPPED_AUTOBEE_VERSION
 
@@ -1715,6 +1718,8 @@ module.exports = class Autobee extends ReadyResource {
     await this._applyWakeupHints()
 
     await this.writers.fastForwarded(ff)
+
+    this._wakeup.announceReached(reached.key, reached.length)
 
     // we moved, so ask our peers to tell us their heads again
     this._requestWakeup()

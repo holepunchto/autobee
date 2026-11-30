@@ -2,7 +2,17 @@ const test = require('brittle')
 const crypto = require('hypercore-crypto')
 const ID = require('hypercore-id-encoding')
 const b4a = require('b4a')
-const { create, replicate, replicateAndSync, sync, same, encode } = require('./helpers')
+const ProtomuxWakeup = require('protomux-wakeup')
+const {
+  create,
+  replicate,
+  replicateAndSync,
+  sync,
+  same,
+  encode,
+  decode,
+  waitFor
+} = require('./helpers')
 
 function randomWriters(n) {
   const keys = []
@@ -107,4 +117,142 @@ test('untrusted-writers - a stalled mirror fast-forwards once the admin moves on
   t.ok(await same(admin, mirror), 'the mirror converged on the admin')
 
   await done()
+})
+
+// a full ordinary table hides a trusted head only from this reader: one wire
+// announcement of its key and length is enough to land it
+test('untrusted-writers - a full table lands a trusted head from one wakeup', async function (t) {
+  const admin = await create(t)
+  const target = await create(t, admin.key)
+  const mirror = await create(t, admin.key, {
+    isTrusted: (key) => b4a.equals(key, target.local.key)
+  })
+
+  // the members are real: the admin records all of them, target included
+  const fillers = randomWriters(128)
+  const values = fillers.map((key) => encode({ addWriter: ID.encode(key) }))
+  values.push(encode({ addWriter: target.local.id, weight: 1 }))
+
+  await admin.append(values)
+  await replicateAndSync(admin, target)
+  await replicateAndSync(admin, mirror)
+
+  for (let i = 0; i < 40; i++) await target.append(encode({ target: i }))
+
+  for (const key of fillers) mirror.writers.wakeup(key, 1)
+  t.is(mirror.writers.maxUntrustedWriters, 128, 'ordinary writer cap')
+  t.is(mirror.writers.size, 128, 'the table is occupied')
+  t.is(await mirror.isLocalTrusted(), false, 'the reader is a real nonadmin')
+  t.absent(mirror.writers.get(target.local.key), 'the target did not get a writer')
+
+  // data replication without the target's own wakeup session, so the one
+  // announcement below is the only external hint it gets
+  const data = target.store.replicate(true)
+  const stream = mirror.replicate(false)
+  data.pipe(stream).pipe(data)
+  t.teardown(() => {
+    data.destroy()
+    stream.destroy()
+  })
+
+  const wakeup = new ProtomuxWakeup()
+  t.teardown(() => wakeup.destroy())
+  wakeup.addStream(data)
+
+  const unrelated = crypto.keyPair().publicKey
+  let announced = 0
+  wakeup.session(target.wakeupCapability.key, {
+    discoveryKey: target.wakeupCapability.discoveryKey,
+    onpeeractive(peer, session) {
+      if (announced++ > 0) return
+      session.announce(peer, [
+        { key: unrelated, length: 1 },
+        { key: target.local.key, length: target.local.length }
+      ])
+    }
+  })
+
+  const landed = await new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), 10_000)
+    mirror.once('move-to', () => {
+      clearTimeout(timer)
+      resolve(true)
+    })
+  })
+
+  t.ok(landed, 'the one announcement landed the head')
+  t.is(announced, 1, 'no second hint was needed')
+  t.absent(mirror.writers.get(target.local.key), 'discovery did not add the target writer')
+  t.absent(mirror.writers.get(unrelated), 'the unrelated key stayed untrusted')
+  t.is(mirror.writers.size, 128, 'no ordinary slot was evicted')
+  t.is(mirror.stats.fastForwards, 1, 'one ordinary fast-forward landed')
+
+  await waitFor(async () => {
+    const entry = await mirror.view.get(b4a.from('latest'))
+    return entry !== null && decode(entry.value).target === 39
+  })
+
+  t.pass('the trusted user value is visible')
+})
+
+test('untrusted-writers - a refused hint stays untrusted', async function (t) {
+  const checks = []
+  const candidate = crypto.keyPair().publicKey
+
+  const admin = await create(t)
+  const mirror = await create(t, admin.key, {
+    isTrusted(key) {
+      checks.push(key)
+      return false
+    }
+  })
+
+  await admin.append(encode({ addWriter: mirror.local.id, weight: 1 }))
+  await replicateAndSync(admin, mirror)
+
+  mirror.writers.maxUntrustedWriters = mirror.writers.size
+
+  await mirror.wakeup({ key: candidate, length: 1 })
+  await waitFor(() => checks.some((key) => b4a.equals(key, candidate)))
+
+  t.absent(mirror.writers.get(candidate), 'no Writer was added')
+  t.absent(
+    mirror.writers.fastForwards.get(b4a.toHex(candidate)),
+    'no fast-forward candidate was retained'
+  )
+  t.is(mirror.stats.fastForwards, 0, 'nothing landed')
+
+  await mirror.append(encode({ local: 'still' }))
+  await replicateAndSync(admin, mirror)
+
+  const entry = await admin.view.get(b4a.from('latest'))
+  t.alike(decode(entry.value), { local: 'still' }, 'the local writer still appends')
+})
+
+test('untrusted-writers - close settles while a hint trust check hangs', async function (t) {
+  const candidate = crypto.keyPair().publicKey
+  let release = null
+
+  const admin = await create(t)
+  const mirror = await create(t, admin.key, {
+    isTrusted(key) {
+      if (!b4a.equals(key, candidate)) return false
+      return new Promise((resolve) => {
+        release = resolve
+      })
+    }
+  })
+
+  await replicateAndSync(admin, mirror)
+
+  mirror.writers.maxUntrustedWriters = mirror.writers.size
+  mirror.writers.wakeup(candidate, 1)
+
+  await waitFor(() => release !== null)
+  await mirror.close()
+
+  release(true)
+  await new Promise((resolve) => setImmediate(resolve))
+
+  t.absent(mirror.writers.get(candidate), 'the closed instance opened nothing')
 })
