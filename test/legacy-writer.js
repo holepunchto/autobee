@@ -104,15 +104,49 @@ test('legacy writer - an unadmitted writer cannot admit one by linking it', asyn
 
   const { writer: b, done } = await legacyPendingWriter(t, a, a)
 
-  // x is NOT added: it reaches apply optimistically, but its link must raise
-  // fetch demand only. Admitting on it would hand an unknown writer a system
-  // record, which _updateSystem and canApply both read as admission
+  // x is NOT added. Its link must raise fetch demand only - admitting on it
+  // would hand an unknown writer a system record, which _updateSystem and
+  // canApply both read as admission.
+  //
+  // The link has to be CRAFTED straight into x's core: through append() the
+  // node could never flush - x cannot apply its own node while b:1 is
+  // unapplicable on x, and only applied nodes flush. A real attacker writes
+  // the block directly, so the test does too
   const x = await create(t, a.key)
   const doneX = replicate(a, x, b)
   await x.update()
-  await x.append(encode({ msg: 'x-is-here' }), { optimistic: true })
-  await appendLinking(x, encode({ msg: 'x-links-b' }), { key: b.local.key, length: 1 })
-  await waitFor(() => a.system.get(b.local.key), 2000)
+
+  const crafted = encoding.encodeOplog({
+    key: x.local.key, // only read by this file's legacyEncodeFor wrapper
+    version: encoding.OPLOG_VERSION,
+    timestamp: Date.now(),
+    links: [{ key: b.local.key, length: 1 }],
+    batch: { start: 0, end: 0 },
+    views: null,
+    trusted: null,
+    witness: null,
+    approvals: null,
+    optimistic: true, // reaches every peer's pipeline regardless of standing
+    value: encode({ msg: 'x-links-b' }),
+    hash: null,
+    weightHint: 0,
+    drift: 0
+  })
+  await x.local.append(crafted)
+  a.hintWakeup({ key: x.local.key, length: 1 })
+
+  // the vacuity trap: assert the link actually REACHED a before judging what
+  // it did - linkedLength is raised the moment a parks x's node on b:1. Under
+  // the regression (admission off linkedLength) b applies immediately instead
+  // of parking, the writer goes idle and is dropped, and THIS assertion trips
+  const bw = await waitFor(() => {
+    const w = a.writers.active.get(b4a.toHex(b.local.key))
+    return w && w.linkedLength >= 1 ? w : null
+  })
+  t.ok(bw, "a received x's node and parked it on the link to b")
+  t.is(bw.trustedLinkedLength, 0, 'the untrusted link raised no admission')
+
+  await waitFor(() => a.system.get(b.local.key), 1500)
   await done()
   await doneX()
 
