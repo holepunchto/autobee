@@ -34,10 +34,10 @@ function writerCore(auto, name) {
 }
 
 // the smallest oplog a writer needs for the drain, links and payload as given
-function oplog(links = [], value = encode({ msg: 'node' })) {
+function oplog(links = [], value = encode({ msg: 'node' }), timestamp = Date.now()) {
   return {
     version: encoding.OPLOG_VERSION,
-    timestamp: Date.now(),
+    timestamp,
     links,
     batch: { start: 0, end: 0 },
     views: null,
@@ -262,6 +262,48 @@ function waitForCandidate(reader, headKey) {
     },
     { timeout: 5000, interval: 5 }
   )
+}
+
+// a writer with two latest reads: node1 is already a head in the boot state,
+// so the reader tracks the branch. the test appends node2 while a lookup for
+// node1 is held, then lets the two resolve out of order
+async function latestRaceRoom(t, hooks, { stamped = true, views = true } = {}) {
+  const admin = await create(t)
+  const writer = await create(t, admin.key)
+  const stamps = [crypto.keyPair().publicKey, crypto.keyPair().publicKey]
+  const targets = [crypto.keyPair().publicKey, crypto.keyPair().publicKey]
+
+  await admin.append(encode({ addWriter: ID.encode(writer.local.key) }))
+  await replicateAndSync(admin, writer)
+
+  const view = (n) => ({
+    flushes: n,
+    system: { key: writer.local.key, start: 0, length: n },
+    view: { key: writer.local.key, start: 0, length: n }
+  })
+
+  const first = oplog([], encode({ from: 'writer', n: 1 }))
+  if (stamped) first.trusted = [{ key: stamps[0], length: 1 }]
+  first.views = views ? view(1) : null
+  await writer.local.append(encoding.encodeOplog(first))
+
+  const storage = await t.tmp()
+  const seed = await create(t, admin.key, { storage, isTrusted: () => false })
+  await replicateAndSync(admin, writer, seed)
+  await seed.close()
+
+  const room = { admin, writer, stamps, targets, storage, view }
+  room.reader = await create(t, admin.key, { storage, ...hooks(room) })
+  await room.reader.update()
+
+  return room
+}
+
+async function appendLatest(room, { stamp = null, views = null } = {}) {
+  const second = oplog([], encode({ from: 'writer', n: 2 }))
+  if (stamp !== null) second.trusted = [{ key: stamp, length: 1 }]
+  second.views = views
+  await room.writer.local.append(encoding.encodeOplog(second))
 }
 
 // what a lookup would answer with, right now
@@ -1524,6 +1566,189 @@ test('untrusted-writers - a candidate read with no head frees its voucher', asyn
   t.ok(reader.writers.size <= cap, 'the cap is respected')
 })
 
+// the stamp lookup resolves after the newer candidate was accepted. the stale
+// read may neither open the old discovery nor unref the newer candidate
+test('untrusted-writers - a stale latest read leaves a newer candidate alone', async function (t) {
+  let releaseFirst = null
+  let startFirst = null
+  const firstGate = new Promise((resolve) => (releaseFirst = resolve))
+  const firstStarted = new Promise((resolve) => (startFirst = resolve))
+  let lookups = 0
+
+  const room = await latestRaceRoom(
+    t,
+    ({ writer, stamps, targets }) => ({
+      isTrusted(key) {
+        if (b4a.equals(key, stamps[0])) {
+          startFirst()
+          return firstGate.then(() => false)
+        }
+
+        return b4a.equals(key, stamps[1])
+      },
+      mostRecentTrusted(view) {
+        if (!b4a.equals(view.core.key, writer.local.key)) return null
+        lookups++
+        return { key: targets[0], length: 1 }
+      }
+    }),
+    { stamped: true, views: true }
+  )
+
+  const writer = room.reader.writers.get(room.writer.local.key)
+  t.ok(writer, 'the reader tracks the writer branch')
+
+  await t.execution(firstStarted, 'the first latest read waits on its stamp')
+
+  const stop = connect(t, room.writer, room.reader)
+
+  await appendLatest(room, { stamp: room.stamps[1], views: room.view(2) })
+
+  await waitFor(() => writer.fastForward !== null, { timeout: 5000, interval: 5 })
+
+  const candidate = writer.fastForward
+
+  t.ok(b4a.equals(candidate.key, room.stamps[1]), 'the newer stamp opened its candidate')
+  t.is(candidate.refs, 1, 'the writer vouches for it once')
+
+  releaseFirst()
+
+  await waitFor(() => writer.evaluating === 0, { timeout: 5000, interval: 5 })
+  await new Promise((resolve) => setImmediate(resolve))
+
+  t.is(writer.fastForward, candidate, 'the stale read left the newer candidate in place')
+  t.is(candidate.refs, 1, 'the stale read did not unref it')
+  t.absent(candidate.isClosed, 'the newer candidate is still open')
+  t.is(lookups, 0, 'the stale read never opened a discovery')
+  t.absent(room.reader.writers.fastForwards.get(hex(room.targets[0])), 'no old candidate')
+
+  await stop()
+})
+
+// the discovery for the older head settles after the newer candidate was
+// accepted. vouching for it then must not take the candidate over
+test('untrusted-writers - a stale discovery leaves a newer candidate alone', async function (t) {
+  let releaseFirst = null
+  let startFirst = null
+  const firstGate = new Promise((resolve) => (releaseFirst = resolve))
+  const firstStarted = new Promise((resolve) => (startFirst = resolve))
+  let lookups = 0
+
+  const room = await latestRaceRoom(
+    t,
+    ({ writer, stamps, targets }) => ({
+      isTrusted(key) {
+        return b4a.equals(key, stamps[1])
+      },
+      mostRecentTrusted(view) {
+        if (!b4a.equals(view.core.key, writer.local.key)) return null
+        if (lookups++ > 0) return null
+
+        startFirst()
+        return firstGate.then(() => ({ key: targets[0], length: 1 }))
+      }
+    }),
+    { stamped: false, views: true }
+  )
+
+  const writer = room.reader.writers.get(room.writer.local.key)
+  t.ok(writer, 'the reader tracks the writer branch')
+
+  await t.execution(firstStarted, 'the first latest read opened its discovery')
+
+  const stop = connect(t, room.writer, room.reader)
+
+  await appendLatest(room, { stamp: room.stamps[1], views: room.view(2) })
+
+  await waitFor(() => writer.fastForward !== null, { timeout: 5000, interval: 5 })
+
+  const candidate = writer.fastForward
+
+  t.ok(b4a.equals(candidate.key, room.stamps[1]), 'the newer stamp opened its candidate')
+
+  releaseFirst()
+
+  await waitFor(() => writer.evaluating === 0, { timeout: 5000, interval: 5 })
+  await new Promise((resolve) => setImmediate(resolve))
+
+  t.is(writer.fastForward, candidate, 'the settled discovery left the newer candidate in place')
+  t.is(candidate.refs, 1, 'the stale discovery did not unref it')
+  t.absent(candidate.isClosed, 'the newer candidate is still open')
+  t.is(lookups, 1, 'only the stale discovery was looked up')
+  t.absent(room.reader.writers.fastForwards.get(hex(room.targets[0])), 'no old candidate')
+
+  await stop()
+})
+
+// a stale latest read that never reached its discovery must not close the
+// discovery a newer latest read has already opened
+test('untrusted-writers - a stale latest read does not cancel a newer discovery', async function (t) {
+  let releaseFirst = null
+  let startFirst = null
+  const firstGate = new Promise((resolve) => (releaseFirst = resolve))
+  const firstStarted = new Promise((resolve) => (startFirst = resolve))
+  let lookups = 0
+  let releaseSecond = null
+  let startSecond = null
+  const secondGate = new Promise((resolve) => (releaseSecond = resolve))
+  const secondStarted = new Promise((resolve) => (startSecond = resolve))
+
+  const room = await latestRaceRoom(
+    t,
+    ({ writer, stamps, targets }) => ({
+      isTrusted(key) {
+        if (b4a.equals(key, stamps[0])) {
+          startFirst()
+          return firstGate.then(() => false)
+        }
+
+        return false
+      },
+      mostRecentTrusted(view) {
+        if (!b4a.equals(view.core.key, writer.local.key)) return null
+        if (lookups++ > 0) return null
+
+        startSecond()
+        return secondGate.then(() => ({ key: targets[1], length: 1 }))
+      }
+    }),
+    { stamped: true, views: true }
+  )
+
+  const writer = room.reader.writers.get(room.writer.local.key)
+  t.ok(writer, 'the reader tracks the writer branch')
+
+  await t.execution(firstStarted, 'the first latest read waits on its stamp')
+
+  const stop = connect(t, room.writer, room.reader)
+
+  await appendLatest(room, { views: room.view(2) })
+
+  await t.execution(secondStarted, 'the newer latest read opened its discovery')
+
+  const newer = writer.discovery
+
+  t.ok(newer !== null, 'the newer discovery is in flight')
+
+  releaseFirst()
+
+  await waitFor(() => writer.evaluating === 1, { timeout: 5000, interval: 5 })
+
+  t.is(writer.discovery, newer, 'the stale read did not cancel the newer discovery')
+  t.is(lookups, 1, 'the stale read never opened a discovery of its own')
+
+  releaseSecond()
+
+  await waitFor(() => writer.fastForward !== null, { timeout: 5000, interval: 5 })
+
+  t.ok(
+    b4a.equals(writer.fastForward.key, room.targets[1]),
+    'the newer discovery opened its candidate'
+  )
+
+  await stop()
+})
+
 // a trusted stamp admits a small-gap candidate through add(): legitimate, but
 // it leaves the reader above the cap once the candidate is stale. the refused
 // dependency then needs every idle head it frees to get back under the cap
@@ -2060,4 +2285,299 @@ test('untrusted-writers - a closed wakeup does not push restored heads', async f
   wakeup.announceReclaimed()
 
   t.is(sent.length, 0, 'the closed wakeup pushed nothing')
+})
+
+// dropping the cancelled inflation that blocked the reclaim is what wakes the
+// refused wait. nothing else refreshes or bumps the room
+test('untrusted-writers - a dropped cancelled inflation retries a refused dependency', async function (t) {
+  const { reader, headKey } = await idleHeadsAtCap(t)
+  const writers = reader.writers
+  const dependency = writerCore(reader, 'dependency')
+  await dependency.ready()
+  await dependency.append(encoding.encodeOplog(oplog()))
+
+  const entry = refuse(writers, dependency.key)
+  const ff = writers.refFastForward(crypto.keyPair().publicKey)
+  const run = { cancelled: true, head: null }
+  ff.inflating = run
+
+  await writers.refresh()
+  t.ok(writers.get(headKey), 'the run in flight keeps the idle head')
+  t.ok(entry.refused, 'the dependency waits while the run is in flight')
+
+  t.absent(ff.oninflated(run, null), 'the cancelled run landed nothing')
+  t.is(ff.inflating, null, 'the cancelled run was dropped')
+
+  await waitFor(() => writers.get(dependency.key) !== null, { timeout: 5000, interval: 10 })
+
+  t.ok(writers.get(dependency.key), 'dropping the cancelled run retried the refusal')
+  t.absent(writers.get(headKey), 'the idle head made the room')
+  t.is(writers.size, writers.maxUntrustedWriters, 'the cap is respected')
+
+  writers.triggers.remove(entry)
+  await reader.updated()
+  writers.unrefFastForward(ff)
+})
+
+// the real untrusted room at the writer cap: 98 applied idle heads, 29
+// dependents blocked on 29 distinct dependency writers and the local writer.
+// every core lives in the room's own store, so no peers or extra Autobees are
+// needed to fill all 128 slots
+const ROOM_IDLE = 98
+const ROOM_DEPENDENTS = 29
+
+// the standard apply helper records a clock and a #NNNNNN entry per applied
+// node, whose value is the node's oplog coordinate (writer key . length)
+async function appliedClock(view) {
+  const entry = await view.get(b4a.from('clock'))
+  return entry === null ? -1 : Number(b4a.toString(entry.value))
+}
+
+async function appliedCoordinates(view) {
+  const coordinates = []
+
+  for await (const { key, value } of view.createReadStream()) {
+    if (b4a.toString(key)[0] !== '#') continue
+    coordinates.push(b4a.toString(value))
+  }
+
+  return coordinates.sort()
+}
+
+async function cappedRoom(t) {
+  let releaseWarmup = null
+  let startWarmup = null
+  const warmupGate = new Promise((resolve) => (releaseWarmup = resolve))
+  const warmupStarted = new Promise((resolve) => (startWarmup = resolve))
+
+  // registered before the room's close: a failed test must never leave the
+  // inflation waiting on a gate nobody opens
+  t.teardown(() => releaseWarmup())
+
+  let holdingWarmup = true
+
+  const auto = await create(t, {
+    isTrusted: () => false,
+    async warmup() {
+      if (!holdingWarmup) return
+      holdingWarmup = false
+      startWarmup()
+      await warmupGate
+    }
+  })
+
+  // leave genesis before granting: at genesis the local bootstrap counts as
+  // trusted, which would let the cap be bypassed as the memberships land
+  await auto.append(encode({ msg: 'init' }))
+  await auto.writers.updateLocalState()
+  t.is(auto.writers.trusted, false, 'the room is untrusted before granting')
+
+  const idle = []
+  const dependencies = []
+  const dependents = []
+
+  for (let i = 0; i < ROOM_IDLE; i++) {
+    const core = writerCore(auto, 'idle-' + i)
+    await core.ready()
+    idle.push(core)
+  }
+
+  for (let i = 0; i < ROOM_DEPENDENTS; i++) {
+    const dependency = writerCore(auto, 'dependency-' + i)
+    const dependent = writerCore(auto, 'dependent-' + i)
+    await Promise.all([dependency.ready(), dependent.ready()])
+    dependencies.push(dependency)
+    dependents.push(dependent)
+  }
+
+  const all = [...idle, ...dependencies, ...dependents]
+  const cap = auto.writers.maxUntrustedWriters
+
+  // granting a writer makes the drain track it. withhold the sessions while the
+  // memberships land, so the room starts with the local writer alone
+  auto.writers.maxUntrustedWriters = 1
+  await auto.append(all.map((core) => encode({ addWriter: ID.encode(core.key) })))
+  auto.writers.maxUntrustedWriters = cap
+
+  // every branch links the applied membership head, the dependents also link
+  // the dependency they wait on. timestamps are deterministic and monotonic
+  const membership = [{ key: auto.local.key, length: auto.local.length }]
+  let timestamp = auto.system.timestamp + 1
+
+  for (let i = 0; i < idle.length; i++) {
+    const value = encode({ from: 'idle', n: i })
+    await idle[i].append(encoding.encodeOplog(oplog(membership, value, timestamp++)))
+  }
+
+  for (let i = 0; i < dependencies.length; i++) {
+    const value = encode({ from: 'dependency', n: i })
+    await dependencies[i].append(encoding.encodeOplog(oplog(membership, value, timestamp++)))
+  }
+
+  for (let i = 0; i < dependents.length; i++) {
+    const link = { key: dependencies[i].key, length: 1 }
+    const value = encode({ from: 'dependent', n: i })
+    await dependents[i].append(encoding.encodeOplog(oplog([link], value, timestamp++)))
+  }
+
+  for (const core of idle) auto.writers.track(core.key).announce(1)
+
+  await waitFor(
+    () => idle.every((core) => (auto.writers.get(core.key) || { length: 0 }).length >= 1),
+    { timeout: 20000, interval: 25 }
+  )
+
+  t.is(auto.writers.size, ROOM_IDLE + 1, 'the idle heads and the local writer are tracked')
+  t.ok(
+    idle.every((core) => {
+      const w = auto.writers.get(core.key)
+      return w !== null && w.isHead && w.isIdle()
+    }),
+    'every idle head is fully applied'
+  )
+
+  // a real inflation nobody can finish: the forced run boots the real system,
+  // and the warmup hook holds it there. while it is in flight the cap may not
+  // reclaim any idle head for a refused dependency
+  const candidate = crypto.keyPair().publicKey
+  const system = auto.system.bee.core
+  const view = auto.system.view
+
+  const ff = auto.writers.refFastForward(candidate)
+  ff.head = {
+    key: candidate,
+    length: 1,
+    op: {
+      views: {
+        flushes: auto.system.flushes + WriterFastForward.MIN_GAP,
+        system: { key: system.key, start: 0, length: system.length },
+        view: { key: view.key, start: 0, length: view.length }
+      }
+    }
+  }
+
+  const run = ff.inflate({ force: true })
+
+  await t.execution(warmupStarted, 'the inflation is held in its warmup')
+  t.ok(ff.inflating !== null, 'the run in flight is the only fast-forward work')
+
+  for (const core of dependents) auto.writers.track(core.key).announce(1)
+
+  await waitFor(() => dependencies.every((core) => refusedSource(auto, core.key)), {
+    timeout: 20000,
+    interval: 25
+  })
+
+  // no latest read may be queued behind the stall: settling one retries the
+  // refusals, which is the event that is under test
+  await waitFor(
+    () => {
+      for (const core of [...idle, ...dependents]) {
+        const w = auto.writers.get(core.key)
+        if (w === null || w.evaluating > 0 || w.latestLength < 1) return false
+      }
+
+      return true
+    },
+    { timeout: 20000, interval: 25 }
+  )
+
+  await waitFor(() => auto._draining === null && auto.bumping === 0, {
+    timeout: 20000,
+    interval: 25
+  })
+
+  const drains = auto.stats.drains
+  const flushes = auto.system.flushes
+
+  await new Promise((resolve) => setTimeout(resolve, 100))
+
+  t.is(auto.stats.drains, drains, 'no drain was queued behind the stall')
+  t.is(auto.system.flushes, flushes, 'nothing applied while the inflation was held')
+  t.is(auto._draining, null, 'the drain is quiet')
+  t.is(auto.bumping, 0, 'no bump is queued')
+
+  return { auto, idle, dependencies, dependents, ff, run, releaseWarmup }
+}
+
+// the cancellation of the only inflation in flight drops the last barrier to a
+// reclaim. no update, refresh, wakeup or cap change may rescue the room: the
+// drop itself has to hand the slot to the refused dependencies
+test('untrusted-writers - the real cap recovers when a held inflation is cancelled', async function (t) {
+  t.timeout(60000)
+
+  const { auto, idle, dependencies, dependents, ff, run, releaseWarmup } = await cappedRoom(t)
+  const cap = auto.writers.maxUntrustedWriters
+
+  t.is(cap, 128, 'the real cap is 128')
+  t.is(await auto.isLocalTrusted(), false, 'the room is untrusted')
+  t.is(auto.writers.size, cap, 'the idle heads and every dependent fill the cap')
+  t.is(auto.stats.fastForwards, 0, 'nothing was landed')
+
+  const dependencyLengths = await Promise.all(dependencies.map((core) => length(auto, core.key)))
+  const dependentLengths = await Promise.all(dependents.map((core) => length(auto, core.key)))
+
+  t.ok(
+    dependencyLengths.every((n) => n === 0),
+    'no dependency applied while the inflation is held'
+  )
+  t.ok(
+    dependentLengths.every((n) => n === 0),
+    'no dependent applied while the inflation is held'
+  )
+  t.ok(
+    dependencies.every((core) => auto.writers.get(core.key) === null),
+    'every dependency is still missing'
+  )
+  t.ok(
+    dependencies.every((core) => refusedSource(auto, core.key)),
+    'every dependent has an active refused wait'
+  )
+
+  // the standard apply helper records a clock and a #NNNNNN inventory of the
+  // applied oplog coordinates. snapshot both before the cancellation; after it
+  // the test only observes the real view
+  const clockBefore = await appliedClock(auto.view)
+  const appliedBefore = await appliedCoordinates(auto.view)
+  const expected = [...dependencies, ...dependents].map((core) => hex(core.key) + '.1').sort()
+
+  t.is(appliedBefore.length, clockBefore + 1, 'the view inventory matches the clock')
+
+  // the cancellation is the only event after the stall. the run is dropped as
+  // cancelled: that drop, not a rescue, has to retry the refused waits
+  ff.cancel()
+  releaseWarmup()
+
+  t.absent(await run, 'the cancelled inflation landed nothing')
+
+  await waitFor(async () => (await appliedClock(auto.view)) >= clockBefore + expected.length, {
+    timeout: 20000,
+    interval: 50
+  })
+
+  await auto.updated()
+
+  t.is(
+    await appliedClock(auto.view),
+    clockBefore + expected.length,
+    'all 58 dependency and dependent writes applied'
+  )
+
+  const appliedAfter = await appliedCoordinates(auto.view)
+
+  t.is(appliedAfter.length, appliedBefore.length + expected.length, 'the view gained 58 writes')
+  t.alike(
+    appliedAfter,
+    [...appliedBefore, ...expected].sort(),
+    'every visible coordinate is a dependency or dependent write'
+  )
+
+  t.ok(
+    idle.every((core) => auto.system.isHead(core.key) || auto.writers.reclaimed.has(hex(core.key))),
+    'the reclaimed idle heads survived as logical heads'
+  )
+  t.is(auto.writers.maxUntrustedWriters, cap, 'the cap was not raised')
+  t.ok(auto.writers.size <= cap, 'the cap is respected')
+  t.is(await auto.isLocalTrusted(), false, 'the room stayed untrusted')
+  t.is(auto.stats.fastForwards, 0, 'no fast-forward landed')
 })
