@@ -307,7 +307,10 @@ test('untrusted-writers - a delayed stale hint keeps a landable candidate', asyn
     candidate,
     'the delayed stale hint kept the landing candidate'
   )
-  t.absent(mirror.writers.fastForwards.get(b4a.toHex(stale)), 'the stale hint got no candidate')
+  t.ok(
+    mirror.writers.fastForwards.has(b4a.toHex(stale)),
+    'the authorized competitor took the second seat'
+  )
 
   landing.release()
 
@@ -324,6 +327,303 @@ test('untrusted-writers - a delayed stale hint keeps a landable candidate', asyn
 
   t.ok(candidate.isClosed, 'the landed candidate was released')
   t.absent(mirror.writers.fastForwards.get(candidate.id), 'no candidate was left behind')
+
+  const remaining = [...mirror.writers.fastForwards.values()].filter((ff) => ff.direct)
+  t.ok(
+    remaining.length === 1 && b4a.equals(remaining[0].key, stale),
+    'only the unconsumed competitor is retained'
+  )
+})
+
+test('untrusted-writers - a stale hint does not drop a candidate still reading', async function (t) {
+  const admin = await create(t)
+  const target = await create(t, admin.key)
+  const stale = crypto.keyPair().publicKey
+  let resolveTarget = null
+  let resolveStale = null
+
+  const mirror = await create(t, admin.key, {
+    isTrusted(key) {
+      if (b4a.equals(key, target.local.key)) {
+        return new Promise((resolve) => {
+          resolveTarget = resolve
+        })
+      }
+      if (!b4a.equals(key, stale)) return false
+      return new Promise((resolve) => {
+        resolveStale = resolve
+      })
+    }
+  })
+
+  await admin.append(encode({ addWriter: target.local.id, weight: 1 }))
+  await replicateAndSync(admin, target)
+  await replicateAndSync(admin, mirror)
+
+  for (let i = 0; i < 40; i++) await target.append(encode({ target: i }))
+
+  mirror.writers.maxUntrustedWriters = mirror.writers.size
+
+  // only the oplog core is served: the candidate reads its head block but the
+  // system blocks it names stay unavailable, so it is still inflating below
+  const data = target.local.replicate(true)
+  const stream = mirror.replicate(false)
+  data.pipe(stream).pipe(data)
+  t.teardown(() => {
+    data.destroy()
+    stream.destroy()
+  })
+
+  mirror.writers.wakeup(target.local.key, target.local.length)
+  await waitFor(() => resolveTarget !== null)
+  resolveTarget(true)
+
+  const reads = b4a.toHex(target.local.key)
+  let reading = null
+  await waitFor(() => {
+    reading = mirror.writers.fastForwards.get(reads)
+    return reading !== undefined && reading.head !== null
+  })
+
+  t.ok(reading, 'the useful candidate is inflating')
+  t.is(reading.inflated, null, 'its system blocks are still unavailable')
+  t.is(reading.isClosed, false, 'it is alive')
+  t.is(mirror.stats.fastForwards, 0, 'nothing landed while it inflates')
+
+  // an authorized but unrelated key shows up while the useful candidate is
+  // still inflating its first head
+  mirror.writers.wakeup(stale, 1)
+  await waitFor(() => resolveStale !== null)
+  resolveStale(true)
+  await new Promise((resolve) => setImmediate(resolve))
+
+  t.is(mirror.stats.fastForwards, 0, 'the stale hint still landed nothing')
+
+  // now the system blocks can arrive: the candidate must still be there
+  const system = target.store.replicate(true)
+  const mirrorSystem = mirror.replicate(false)
+  system.pipe(mirrorSystem).pipe(system)
+  t.teardown(() => {
+    system.destroy()
+    mirrorSystem.destroy()
+  })
+
+  await t.execution(
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('the useful candidate was dropped')), 3000)
+      mirror.once('move-to', () => {
+        clearTimeout(timer)
+        resolve()
+      })
+    }),
+    'the useful candidate still lands'
+  )
+
+  const entry = await mirror.view.get(b4a.from('latest'))
+  t.is(decode(entry.value).target, 39, 'the trusted value is visible')
+})
+
+test('untrusted-writers - a stalled candidate does not block a second useful one', async function (t) {
+  const admin = await create(t)
+  const target = await create(t, admin.key)
+  const stalled = crypto.keyPair().publicKey
+  const pressure = crypto.keyPair().publicKey
+
+  const mirror = await create(t, admin.key, {
+    isTrusted: (key) =>
+      b4a.equals(key, target.local.key) || b4a.equals(key, stalled) || b4a.equals(key, pressure)
+  })
+
+  await admin.append(encode({ addWriter: target.local.id, weight: 1 }))
+  await replicateAndSync(admin, target)
+  await replicateAndSync(admin, mirror)
+
+  for (let i = 0; i < 40; i++) await target.append(encode({ target: i }))
+
+  const data = target.store.replicate(true)
+  const stream = mirror.replicate(false)
+  data.pipe(stream).pipe(data)
+  t.teardown(() => {
+    data.destroy()
+    stream.destroy()
+  })
+
+  mirror.writers.maxUntrustedWriters = mirror.writers.size
+  const landing = holdLanding(t, mirror)
+
+  // a trusted key nobody serves, then a useful one: both are direct candidates
+  mirror.writers.wakeup(stalled, 1)
+  await new Promise((resolve) => setImmediate(resolve))
+  mirror.writers.wakeup(target.local.key, target.local.length)
+
+  await landing.started
+
+  const direct = () => [...mirror.writers.fastForwards.values()].filter((ff) => ff.direct)
+
+  t.is(direct().length, 2, 'the two direct candidates compete')
+  t.ok(mirror.writers.fastForwards.has(b4a.toHex(stalled)), 'the stalled one keeps its seat')
+  t.ok(mirror.writers.fastForwards.has(b4a.toHex(target.local.key)), 'so does the useful one')
+
+  // a third key at the bound does not displace the landable candidate
+  mirror.writers.wakeup(pressure, 1)
+  await new Promise((resolve) => setImmediate(resolve))
+  t.is(direct().length, 2, 'the bound of two holds')
+  t.absent(mirror.writers.fastForwards.get(b4a.toHex(pressure)), 'pressure did not displace it')
+
+  landing.release()
+
+  await t.execution(
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('the useful candidate never landed')), 3000)
+      mirror.once('move-to', () => {
+        clearTimeout(timer)
+        resolve()
+      })
+    }),
+    'the useful candidate lands without waiting for the stalled one'
+  )
+
+  // the landing freed its seat, so a later key can still be discovered
+  mirror.writers.wakeup(pressure, 1)
+  await waitFor(() => mirror.writers.fastForwards.has(b4a.toHex(pressure)))
+  t.is(direct().length, 2, 'the bound still holds')
+})
+
+test('untrusted-writers - a competitor hinted during a landing is kept', async function (t) {
+  const admin = await create(t)
+  const first = await create(t, admin.key)
+  const second = await create(t, admin.key)
+
+  const mirror = await create(t, admin.key, {
+    isTrusted: (key) => b4a.equals(key, first.local.key) || b4a.equals(key, second.local.key)
+  })
+
+  await admin.append(encode({ addWriter: first.local.id, weight: 1 }))
+  await admin.append(encode({ addWriter: second.local.id, weight: 1 }))
+  await replicateAndSync(admin, first, second)
+  await replicateAndSync(admin, mirror)
+
+  for (let i = 0; i < 40; i++) await first.append(encode({ first: i }))
+  for (let i = 0; i < 80; i++) await second.append(encode({ second: i }))
+
+  mirror.writers.maxUntrustedWriters = mirror.writers.size
+
+  const streams = []
+  for (const peer of [first, second]) {
+    const data = peer.store.replicate(true)
+    const stream = mirror.replicate(false)
+    data.pipe(stream).pipe(data)
+    streams.push([data, stream])
+  }
+  t.teardown(() => {
+    for (const [data, stream] of streams) {
+      data.destroy()
+      stream.destroy()
+    }
+  })
+
+  const moves = []
+  mirror.on('move-to', () => moves.push(mirror.system.flushes))
+
+  // the second author is hinted after the system reset of the first landing,
+  // before its cleanup runs: it must not be unrefed with the landed candidate
+  const reset = mirror.system.reset.bind(mirror.system)
+  let injected = false
+  mirror.system.reset = async function (...args) {
+    const result = await reset(...args)
+    if (!injected) {
+      injected = true
+      mirror._wakeup.hint({ key: second.local.key, length: second.local.length })
+    }
+    return result
+  }
+
+  mirror.writers.wakeup(first.local.key, first.local.length)
+
+  await t.execution(
+    waitFor(() => moves.length >= 2, { timeout: 5000 }),
+    'both heads landed'
+  )
+
+  t.is(moves.length, 2, 'both heads landed')
+  t.ok(moves[1] > moves[0], 'the second landing is on the newer head')
+  t.is(mirror.stats.fastForwards, 2, 'two ordinary landings, no network rescue')
+
+  const entry = await mirror.view.get(b4a.from('latest'))
+  t.is(decode(entry.value).second, 79, 'the final value is the newer author')
+
+  await t.execution(
+    waitFor(() => [...mirror.writers.fastForwards.values()].every((ff) => !ff.direct)),
+    'the direct candidates were released'
+  )
+  t.absent(mirror.writers.hintedFastForward, 'no direct candidate was left behind')
+})
+
+test('untrusted-writers - a newer same-key hint during a landing is kept', async function (t) {
+  const admin = await create(t)
+  const target = await create(t, admin.key)
+
+  const mirror = await create(t, admin.key, {
+    isTrusted: (key) => b4a.equals(key, target.local.key)
+  })
+
+  await admin.append(encode({ addWriter: target.local.id, weight: 1 }))
+  await replicateAndSync(admin, target)
+  await replicateAndSync(admin, mirror)
+
+  for (let i = 0; i < 40; i++) await target.append(encode({ target: i }))
+
+  const data = target.store.replicate(true)
+  const stream = mirror.replicate(false)
+  data.pipe(stream).pipe(data)
+  t.teardown(() => {
+    data.destroy()
+    stream.destroy()
+  })
+
+  mirror.writers.maxUntrustedWriters = mirror.writers.size
+  const landing = holdLanding(t, mirror)
+
+  mirror.writers.wakeup(target.local.key, target.local.length)
+  await landing.started
+
+  for (let i = 40; i < 80; i++) await target.append(encode({ target: i }))
+
+  const moves = []
+  mirror.on('move-to', () => moves.push(mirror.system.flushes))
+
+  // the same author moved on: the hint lands after the system reset of the
+  // first landing, before its cleanup, and must outlive that cleanup
+  const reset = mirror.system.reset.bind(mirror.system)
+  let injected = false
+  mirror.system.reset = async function (...args) {
+    const result = await reset(...args)
+    if (!injected) {
+      injected = true
+      mirror._wakeup.hint({ key: target.local.key, length: target.local.length })
+    }
+    return result
+  }
+
+  landing.release()
+
+  await t.execution(
+    waitFor(() => moves.length >= 2, { timeout: 5000 }),
+    'both heads landed'
+  )
+
+  t.is(moves.length, 2, 'both the consumed and the newer coordinate landed')
+  t.ok(moves[1] > moves[0], 'the second landing is the newer coordinate')
+  t.is(mirror.stats.fastForwards, 2, 'two ordinary landings, no repeat hint')
+
+  const entry = await mirror.view.get(b4a.from('latest'))
+  t.is(decode(entry.value).target, 79, 'the final value is the newer coordinate')
+
+  await t.execution(
+    waitFor(() => [...mirror.writers.fastForwards.values()].every((ff) => !ff.direct)),
+    'the direct candidates were released'
+  )
+  t.absent(mirror.writers.hintedFastForward, 'the consumed direct ref was released')
 })
 
 test('untrusted-writers - a refused hint stays untrusted', async function (t) {

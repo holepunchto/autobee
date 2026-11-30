@@ -1717,7 +1717,7 @@ module.exports = class Autobee extends ReadyResource {
     // process any wakeup while fast-forward itself was in flight
     await this._applyWakeupHints()
 
-    await this.writers.fastForwarded(ff)
+    await this.writers.fastForwarded(ff, reached)
 
     this._wakeup.announceReached(reached.key, reached.length)
 
