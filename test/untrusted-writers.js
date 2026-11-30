@@ -461,6 +461,134 @@ test('untrusted-writers - an older tip read cannot cancel a newer grace', async 
   )
 })
 
+// a hint that arrives while the direct core opens is newer than the cached tip:
+// landing on the old tip must not spend it, and signed growth during its one
+// bounded grace still lands
+test('untrusted-writers - an opening hint follows growth past a cached signed tip', async function (t) {
+  const key = crypto.keyPair().publicKey
+  let release = null
+  const ready = new Promise((resolve) => {
+    release = resolve
+  })
+  const { ff, core, writers } = directLandingRig(t, key, { length: 2, ready })
+
+  core.blocks.set(1, core.block(2, encode({ target: 1 })))
+
+  ff.announceDirect(5)
+
+  await waitFor(() => ff.directWatcher !== null)
+  t.is(ff.directWatcher.core, null, 'the hint arrives while the core opens')
+
+  release()
+  await waitFor(() => ff.head !== null && ff.head.length === 2)
+  t.alike(decode(ff.head.op.value), { target: 1 }, 'the cached signed value was read')
+
+  const watcher = ff.directWatcher
+  await writers.fastForwarded(ff, { key, length: 2 })
+
+  t.is(ff.directWatcher, watcher, 'the old tip landing kept the direct seat')
+  if (ff.directWatcher !== watcher) return
+  t.ok(watcher.grace !== null, 'one bounded grace followed the opening hint')
+
+  core.append(core.block(5, encode({ target: 4 })))
+
+  await waitFor(() => ff.head !== null && ff.head.length === 3)
+  t.alike(decode(ff.head.op.value), { target: 4 }, 'the signed growth was read')
+  t.is(watcher.grace, null, 'the signed growth cancelled the grace')
+
+  await writers.fastForwarded(ff, { key, length: 3 })
+  t.absent(ff.directWatcher, 'the newer signed landing consumed the seat')
+  t.absent(writers.hintedFastForwards.has(ff), 'the direct seat was released')
+})
+
+// only the largest length matters: a smaller hint after it must not downgrade
+// an opening that is still ahead of the cached signed tip
+test('untrusted-writers - the largest opening hint is the one that counts', async function (t) {
+  const key = crypto.keyPair().publicKey
+  let release = null
+  const ready = new Promise((resolve) => {
+    release = resolve
+  })
+  const { ff, core, writers } = directLandingRig(t, key, { length: 4, ready })
+
+  core.blocks.set(3, core.block(4))
+
+  ff.announceDirect(3)
+  ff.announceDirect(5)
+  ff.announceDirect(4)
+
+  release()
+  await waitFor(() => ff.head !== null && ff.head.length === 4)
+
+  const watcher = ff.directWatcher
+  await writers.fastForwarded(ff, { key, length: 4 })
+
+  t.is(ff.directWatcher, watcher, 'the largest opening hint kept the seat')
+  if (ff.directWatcher !== watcher) return
+  t.ok(watcher.grace !== null, 'the largest hint is ahead of the signed baseline')
+})
+
+// an opening hint the signed tip already fulfils is not unauthenticated work
+test('untrusted-writers - a fulfilled opening hint gets no grace', async function (t) {
+  const key = crypto.keyPair().publicKey
+  let release = null
+  const ready = new Promise((resolve) => {
+    release = resolve
+  })
+  const { ff, core, writers } = directLandingRig(t, key, { length: 5, ready })
+
+  core.blocks.set(4, core.block(5))
+
+  ff.announceDirect(5)
+
+  release()
+  await waitFor(() => ff.head !== null && ff.head.length === 5)
+
+  const watcher = ff.directWatcher
+  await writers.fastForwarded(ff, { key, length: 5 })
+
+  t.absent(ff.directWatcher, 'the fulfilled opening was consumed')
+  t.is(watcher.graced, false, 'a fulfilled opening gets no grace')
+  t.is(watcher.grace, null, 'no timer was started')
+})
+
+// a shared ordinary candidate can land while the direct core is still opening:
+// an opening hint ahead of the reached length seeds the same bounded grace
+test('untrusted-writers - a shared landing keeps an opening hint while it opens', async function (t) {
+  const key = crypto.keyPair().publicKey
+  let release = null
+  const ready = new Promise((resolve) => {
+    release = resolve
+  })
+  const { ff, core, writers } = directLandingRig(t, key, { length: 2, ready })
+
+  core.blocks.set(1, core.block(2, encode({ target: 1 })))
+
+  ff.announceDirect(5)
+  await waitFor(() => ff.directWatcher !== null)
+
+  const watcher = ff.directWatcher
+  t.is(watcher.core, null, 'the shared candidate lands while the core opens')
+
+  await writers.fastForwarded(ff, { key, length: 2 })
+
+  t.is(ff.directWatcher, watcher, 'the shared landing kept the direct seat')
+  if (ff.directWatcher !== watcher) return
+  t.ok(watcher.grace !== null, 'the reached length seeded one bounded grace')
+
+  release()
+  await waitFor(() => ff.head !== null && ff.head.length === 2)
+  t.ok(watcher.grace !== null, 'the equal cached read did not cancel the grace')
+
+  core.append(core.block(5, encode({ target: 4 })))
+  await waitFor(() => ff.head !== null && ff.head.length === 3)
+  t.alike(decode(ff.head.op.value), { target: 4 }, 'the signed growth was read')
+  t.is(watcher.grace, null, 'signed growth still preempts the grace')
+
+  await writers.fastForwarded(ff, { key, length: 3 })
+  t.absent(ff.directWatcher, 'the newer signed landing consumed the seat')
+})
+
 // an already-applied coordinate can still name an author whose signed head
 // moved on: at the cap the filtered hint nominates the key, never a Writer
 test('untrusted-writers - a filtered stale hint nominates a newer signed head', async function (t) {
@@ -1304,6 +1432,77 @@ function directCoreRig(t, key, length = 0) {
   }
 
   const ff = new WriterFastForward(writers, key, b4a.toHex(key), 0, true)
+  t.teardown(() => ff.close())
+
+  return { ff, core, writers }
+}
+
+// a direct seat over the real ActiveWriters consumption path: the private core
+// can stay unready while the test announces, lands or grows the signed tip
+function directLandingRig(t, key, opts = {}) {
+  const { ActiveWriters } = require('../lib/writers.js')
+  const encoding = require('../lib/encoding.js')
+  const listeners = new Set()
+
+  function block(at, value) {
+    return encoding.encodeOplog({
+      version: 4,
+      timestamp: 0,
+      links: [],
+      batch: null,
+      views: { flushes: at, system: { key, start: 0, length: 1 } },
+      trusted: null,
+      witness: null,
+      approvals: null,
+      optimistic: false,
+      value,
+      hash: null,
+      weightHint: 0,
+      drift: 0
+    })
+  }
+
+  const core = {
+    length: opts.length || 0,
+    blocks: new Map(),
+    ready: () => opts.ready || Promise.resolve(),
+    close: () => Promise.resolve(),
+    on(name, fn) {
+      listeners.add(fn)
+    },
+    off(name, fn) {
+      listeners.delete(fn)
+    },
+    get(index) {
+      return Promise.resolve(core.blocks.get(index) || null)
+    },
+    append(value) {
+      core.blocks.set(core.length, value)
+      core.length++
+      for (const fn of listeners) fn()
+    },
+    block
+  }
+
+  const auto = {
+    local: { key: crypto.keyPair().publicKey },
+    emit() {},
+    _ffEnabled: true,
+    openCore: () => core,
+    system: { flushes: 0, version: 4, isGenesis: () => false },
+    remapped: false,
+    committing: false
+  }
+
+  const writers = new ActiveWriters(auto)
+  writers.auto = auto
+  writers.directGraceTimeout = opts.directGraceTimeout || 1000
+  // the test calls the real consumption path with the length a landing reached
+  writers.moved = async () => {}
+  writers.rankFastForwards = () => {}
+
+  const ff = writers.refFastForward(key, true)
+  writers.hintedFastForwards.add(ff)
   t.teardown(() => ff.close())
 
   return { ff, core, writers }
