@@ -195,6 +195,137 @@ test('untrusted-writers - a full table lands a trusted head from one wakeup', as
   t.pass('the trusted user value is visible')
 })
 
+test('untrusted-writers - concurrent hints for one trusted key keep one direct owner', async function (t) {
+  const admin = await create(t)
+  const target = await create(t, admin.key)
+  const pending = []
+
+  const mirror = await create(t, admin.key, {
+    isTrusted(key) {
+      if (!b4a.equals(key, target.local.key)) return false
+      return new Promise((resolve) => pending.push(resolve))
+    }
+  })
+
+  await admin.append(encode({ addWriter: target.local.id, weight: 1 }))
+  await replicateAndSync(admin, target)
+  await replicateAndSync(admin, mirror)
+
+  for (let i = 0; i < 40; i++) await target.append(encode({ target: i }))
+
+  const data = target.store.replicate(true)
+  const stream = mirror.replicate(false)
+  data.pipe(stream).pipe(data)
+  t.teardown(() => {
+    data.destroy()
+    stream.destroy()
+  })
+
+  mirror.writers.maxUntrustedWriters = mirror.writers.size
+  const landing = holdLanding(t, mirror)
+
+  // both lookups start before either trust check answers
+  mirror.writers.wakeup(target.local.key, 20)
+  mirror.writers.wakeup(target.local.key, 40)
+
+  await waitFor(() => pending.length >= 1)
+  for (const resolve of pending) resolve(true)
+
+  await landing.started
+
+  const ff = mirror.writers.hintedFastForward
+  t.ok(ff !== null, 'one direct candidate is retained')
+  t.is(ff.refs, 1, 'one reference for the direct owner')
+  t.is(ff.hinted, 40, 'the highest hinted length was merged')
+
+  landing.release()
+
+  await t.execution(
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('no fast-forward')), 3000)
+      mirror.once('move-to', () => {
+        clearTimeout(timer)
+        resolve()
+      })
+    }),
+    'the candidate lands'
+  )
+
+  t.is(ff.isClosed, true, 'the landed candidate was released')
+  t.absent(mirror.writers.fastForwards.get(ff.id), 'no direct candidate was left behind')
+})
+
+test('untrusted-writers - a delayed stale hint keeps a landable candidate', async function (t) {
+  const admin = await create(t)
+  const target = await create(t, admin.key)
+  const stale = crypto.keyPair().publicKey
+  let resolveStale = null
+
+  const mirror = await create(t, admin.key, {
+    isTrusted(key) {
+      if (b4a.equals(key, target.local.key)) return true
+      if (!b4a.equals(key, stale)) return false
+      return new Promise((resolve) => {
+        resolveStale = resolve
+      })
+    }
+  })
+
+  await admin.append(encode({ addWriter: target.local.id, weight: 1 }))
+  await replicateAndSync(admin, target)
+  await replicateAndSync(admin, mirror)
+
+  for (let i = 0; i < 40; i++) await target.append(encode({ target: i }))
+
+  const data = target.store.replicate(true)
+  const stream = mirror.replicate(false)
+  data.pipe(stream).pipe(data)
+  t.teardown(() => {
+    data.destroy()
+    stream.destroy()
+  })
+
+  mirror.writers.maxUntrustedWriters = mirror.writers.size
+  const landing = holdLanding(t, mirror)
+
+  mirror.writers.wakeup(target.local.key, target.local.length)
+
+  // the candidate is inflated and the drain has picked it, before it lands
+  await landing.started
+
+  const candidate = mirror.writers.hintedFastForward
+  t.ok(candidate !== null, 'the trusted candidate is retained')
+  t.is(mirror.writers.nextFastForward(), candidate, 'and is the one the drain will land')
+
+  mirror.writers.wakeup(stale, 1)
+  await waitFor(() => resolveStale !== null)
+  resolveStale(true)
+  await new Promise((resolve) => setImmediate(resolve))
+
+  t.is(
+    mirror.writers.hintedFastForward,
+    candidate,
+    'the delayed stale hint kept the landing candidate'
+  )
+  t.absent(mirror.writers.fastForwards.get(b4a.toHex(stale)), 'the stale hint got no candidate')
+
+  landing.release()
+
+  await t.execution(
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('the landing candidate was dropped')), 3000)
+      mirror.once('move-to', () => {
+        clearTimeout(timer)
+        resolve()
+      })
+    }),
+    'the candidate still lands'
+  )
+
+  t.ok(candidate.isClosed, 'the landed candidate was released')
+  t.absent(mirror.writers.fastForwards.get(candidate.id), 'no candidate was left behind')
+})
+
 test('untrusted-writers - a refused hint stays untrusted', async function (t) {
   const checks = []
   const candidate = crypto.keyPair().publicKey
@@ -228,6 +359,35 @@ test('untrusted-writers - a refused hint stays untrusted', async function (t) {
   const entry = await admin.view.get(b4a.from('latest'))
   t.alike(decode(entry.value), { local: 'still' }, 'the local writer still appends')
 })
+
+function holdLanding(t, auto) {
+  let release = null
+  let onStarted = null
+  let held = true
+
+  const started = new Promise((resolve) => {
+    onStarted = resolve
+  })
+
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+
+  const apply = auto._applyFastForward.bind(auto)
+
+  auto._applyFastForward = async function (ff) {
+    if (!held) return apply(ff)
+    held = false
+    onStarted()
+    await gate
+    return apply(ff)
+  }
+
+  // release before the instance teardown closes a drain that may hold the gate
+  t.teardown(() => release(), { order: -1 })
+
+  return { started, release: () => release() }
+}
 
 test('untrusted-writers - close settles while a hint trust check hangs', async function (t) {
   const candidate = crypto.keyPair().publicKey
