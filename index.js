@@ -981,7 +981,12 @@ module.exports = class Autobee extends ReadyResource {
     if (length) {
       const info = await this.system.get(key)
       // if we've seen this already, ignore - unless we may still land on it
-      if (info && info.length >= length && !(await this._isLandingHead(key))) return
+      if (info && info.length >= length && !(await this._isLandingHead(key))) {
+        // a stale coordinate can still name a trusted author whose signed
+        // head moved on: at the cap that is a nomination, never a Writer
+        if (length > 0) this.writers.nominate(key, length)
+        return
+      }
     }
     results.push({ key, length })
   }

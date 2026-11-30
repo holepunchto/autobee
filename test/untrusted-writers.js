@@ -195,6 +195,342 @@ test('untrusted-writers - a full table lands a trusted head from one wakeup', as
   t.pass('the trusted user value is visible')
 })
 
+// a sparse core can learn a newer signed length while the older tip is still
+// being fetched: the pending read is preempted so the newer tip is not masked
+test('untrusted-writers - signed growth preempts a pending direct tip read', async function (t) {
+  const WriterFastForward = require('../lib/fast-forward.js')
+  const encoding = require('../lib/encoding.js')
+  const key = crypto.keyPair().publicKey
+  const cancelled = []
+
+  function block(length) {
+    return encoding.encodeOplog({
+      version: 4,
+      timestamp: 0,
+      links: [],
+      batch: null,
+      views: { flushes: length, system: { key, start: 0, length: 1 } },
+      trusted: null,
+      witness: null,
+      approvals: null,
+      optimistic: false,
+      value: null,
+      hash: null,
+      weightHint: 0,
+      drift: 0
+    })
+  }
+
+  const core = {
+    length: 2,
+    blocks: new Map([[0, block(0)]]),
+    listeners: new Set(),
+    ready: () => Promise.resolve(),
+    close: () => Promise.resolve(),
+    on(name, fn) {
+      this.listeners.add(fn)
+    },
+    off(name, fn) {
+      this.listeners.delete(fn)
+    },
+    get(index, opts) {
+      if (this.blocks.has(index)) return Promise.resolve(this.blocks.get(index))
+
+      const session = opts.activeRequests
+
+      return new Promise((resolve, reject) => {
+        const ref = {
+          context: {
+            replicator: { queueUpdateAll() {} },
+            detach(self, err) {
+              const i = session.indexOf(self)
+              if (i !== -1) session.splice(i, 1)
+              cancelled.push(index)
+              reject(err || new Error('cancelled'))
+            }
+          }
+        }
+
+        session.push(ref)
+      })
+    },
+    append(value) {
+      this.blocks.set(this.length, value)
+      this.length++
+      for (const fn of this.listeners) fn()
+    }
+  }
+
+  const writers = {
+    auto: { openCore: () => core },
+    rankFastForwards() {},
+    _releaseDirect() {
+      t.fail('the direct seat was released on a signed append')
+    }
+  }
+
+  const ff = new WriterFastForward(writers, key, b4a.toHex(key), 0, true)
+  t.teardown(() => ff.close())
+
+  ff.announceDirect(2)
+
+  await t.execution(
+    waitFor(() => ff.directWatcher && ff.directWatcher.activeRequests.length === 1),
+    'one pending tip read'
+  )
+
+  const watcher = ff.directWatcher
+  t.ok(watcher, 'the seat read the signed tip')
+  if (watcher === undefined) return
+
+  t.is(watcher.length, 2, 'the older signed tip is being read')
+
+  core.append(block(2))
+
+  await t.execution(
+    waitFor(() => ff.head !== null && ff.head.length === 3),
+    'the newer signed tip is read'
+  )
+
+  t.alike(cancelled, [1], 'the pending read was preempted')
+  t.is(watcher.length, 3, 'the past read did not mask the new tip')
+})
+
+// an append that lands after the read loop's last look but before the reading
+// flag is cleared cannot start a read itself: the settle must pick it up
+test('untrusted-writers - signed growth appended while a tip read settles is not dropped', async function (t) {
+  const key = crypto.keyPair().publicKey
+  const { ff, core, writers } = directCoreRig(t, key, 2)
+
+  ff.announceDirect(2)
+
+  await waitFor(() => ff.directWatcher && ff.directWatcher.activeRequests.length === 1)
+
+  const watcher = ff.directWatcher
+  t.ok(watcher, 'the seat reads the signed tip')
+  if (watcher === undefined) return
+
+  t.ok(core.settle(1, core.block(2)), 'the older tip was read')
+
+  // the loop takes the block and returns, its settle callback has not run yet
+  await Promise.resolve()
+
+  t.is(ff.head !== null ? ff.head.length : 0, 2, 'the older tip landed first')
+
+  core.append(core.block(3))
+
+  t.is(watcher.reading, true, 'the append arrives before the reading flag is cleared')
+
+  await t.execution(
+    waitFor(() => ff.head !== null && ff.head.length === 3),
+    'the append that lost the flag race is still read'
+  )
+
+  t.is(watcher.length, 3, 'the newer signed tip was read')
+  t.is(
+    core.reads.filter((index) => index === 2).length,
+    1,
+    'the settle dispatched exactly one read for the growth'
+  )
+  t.is(writers.released.length, 0, 'the seat was not released')
+})
+
+// the same author can announce again while an older tip is being read: the
+// older completion must not spend the newer signal
+test('untrusted-writers - an older tip read cannot spend a newer announce', async function (t) {
+  const key = crypto.keyPair().publicKey
+  const { ff, core, writers } = directCoreRig(t, key, 2)
+
+  ff.announceDirect(2)
+
+  await waitFor(() => ff.directWatcher && ff.directWatcher.activeRequests.length === 1)
+
+  const watcher = ff.directWatcher
+  t.ok(watcher, 'the seat reads the signed tip')
+  if (watcher === undefined) return
+
+  // a positive wakeup beyond the verified tip, while its block is in flight
+  ff.announceDirect(5)
+  t.is(watcher.pending, true, 'the newer announce is pending')
+
+  t.ok(core.settle(1, core.block(2)), 'the older tip was read')
+
+  await waitFor(() => ff.head !== null && ff.head.length === 2)
+  await waitFor(() => watcher.reading === false)
+
+  t.is(watcher.pending, true, 'the older completion did not spend the newer announce')
+  t.is(writers.released.length, 0, 'the seat was not released')
+  t.is(writers.graces.length, 0, 'the completion did not start a grace')
+})
+
+// an append is the observation of its length: an announce that comes after it
+// is not spent by the read of that already-seen length
+test('untrusted-writers - an announce after a signed append survives its read', async function (t) {
+  const key = crypto.keyPair().publicKey
+  const { ff, core } = directCoreRig(t, key, 2)
+
+  ff.announceDirect(2)
+
+  await waitFor(() => ff.directWatcher && ff.directWatcher.activeRequests.length === 1)
+
+  const watcher = ff.directWatcher
+  t.ok(watcher, 'the seat reads the signed tip')
+  if (watcher === undefined) return
+
+  // the signed length grows, the newer tip block is not here yet
+  core.grow()
+
+  // the same author announces again before the newer tip is read
+  ff.announceDirect(5)
+  t.is(watcher.pending, true, 'the newer announce is pending')
+
+  await waitFor(() => ff.directWatcher.activeRequests.some((request) => request.index === 2))
+  t.ok(core.settle(2, core.block(3)), 'the newer tip was read')
+
+  await waitFor(() => ff.head !== null && ff.head.length === 3)
+  await waitFor(() => watcher.reading === false)
+
+  t.is(watcher.pending, true, 'the append observation did not spend the newer announce')
+})
+
+// an announce older than the verified tip is still spent by that tip
+test('untrusted-writers - a newer verified tip spends an older announce', async function (t) {
+  const key = crypto.keyPair().publicKey
+  const { ff, core } = directCoreRig(t, key, 1)
+
+  core.blocks.set(0, core.block(1))
+
+  ff.announceDirect(1)
+
+  await waitFor(
+    () => ff.directWatcher !== null && ff.directWatcher.reading === false && ff.head !== null
+  )
+
+  const watcher = ff.directWatcher
+  t.ok(watcher, 'the seat read the verified tip')
+  if (watcher === undefined) return
+
+  ff.announceDirect(4)
+  t.is(watcher.pending, true, 'the announce is newer than the tip read')
+
+  await waitFor(() => watcher.reading === false)
+
+  core.append(core.block(2))
+
+  await waitFor(() => ff.head !== null && ff.head.length === 2)
+  await waitFor(() => watcher.reading === false)
+
+  t.is(watcher.pending, false, 'the verified tip that saw the announce spent it')
+})
+
+// a grace that starts while an older tip is being read is not cancelled by
+// that already-started read completing
+test('untrusted-writers - an older tip read cannot cancel a newer grace', async function (t) {
+  const key = crypto.keyPair().publicKey
+  const { ff, core, writers } = directCoreRig(t, key, 2)
+
+  ff.announceDirect(2)
+
+  await waitFor(() => ff.directWatcher && ff.directWatcher.activeRequests.length === 1)
+
+  const watcher = ff.directWatcher
+  t.ok(watcher, 'the seat reads the signed tip')
+  if (watcher === undefined) return
+
+  // a landing for an earlier head starts the one bounded grace meanwhile
+  t.is(watcher.graceFor(1), true, 'the post-landing grace started')
+
+  t.ok(core.settle(1, core.block(2)), 'the older tip was read')
+
+  // the read returns well before the grace timer can fire
+  await Promise.resolve()
+
+  t.is(ff.head !== null ? ff.head.length : 0, 2, 'the older tip landed')
+  t.ok(watcher.grace !== null, 'the older read completing kept the grace')
+
+  await t.execution(
+    waitFor(() => writers.graces.length === 1, { timeout: 1000 }),
+    'the grace ran'
+  )
+
+  t.is(watcher.grace, null, 'the timer cleared itself')
+  t.alike(
+    writers.graces.map((g) => g.length),
+    [1],
+    'the grace ran once for the landing it guarded'
+  )
+})
+
+// an already-applied coordinate can still name an author whose signed head
+// moved on: at the cap the filtered hint nominates the key, never a Writer
+test('untrusted-writers - a filtered stale hint nominates a newer signed head', async function (t) {
+  const admin = await create(t)
+  const target = await create(t, admin.key)
+  const mirror = await create(t, admin.key, {
+    isTrusted: (key) => b4a.equals(key, target.local.key)
+  })
+
+  await admin.append(encode({ addWriter: target.local.id, weight: 1 }))
+  await replicateAndSync(admin, target)
+  await replicateAndSync(admin, mirror)
+
+  for (let i = 0; i < 40; i++) await target.append(encode({ target: i }))
+  await replicateAndSync(target, mirror)
+
+  const seen = await mirror.system.get(target.local.key)
+  t.ok(seen && seen.length >= 40, 'the stale coordinate was applied before')
+
+  // the author moves on, and the mirror stops tracking its Writer
+  for (let i = 40; i < 80; i++) await target.append(encode({ target: i }))
+
+  const targetWriter = mirror.writers.get(target.local.key)
+  t.ok(targetWriter !== null, 'the mirror tracked the author')
+  await targetWriter.close()
+  mirror.writers.maxUntrustedWriters = mirror.writers.size
+
+  t.absent(mirror.writers.get(target.local.key), 'the author is not tracked')
+
+  const data = target.store.replicate(true)
+  const stream = mirror.replicate(false)
+  data.pipe(stream).pipe(data)
+  t.teardown(() => {
+    data.destroy()
+    stream.destroy()
+  })
+
+  // the hint names a coordinate the system has already seen
+  const nominated = []
+  const hintFastForward = mirror.writers._hintFastForward.bind(mirror.writers)
+  mirror.writers._hintFastForward = function (key, length) {
+    nominated.push({ key, length })
+    return hintFastForward(key, length)
+  }
+
+  mirror._wakeup.hint({ key: target.local.key, length: 40 })
+
+  await t.execution(
+    waitFor(
+      async () => {
+        const entry = await mirror.view.get(b4a.from('latest'))
+        return entry !== null && decode(entry.value).target === 79
+      },
+      { timeout: 10_000 }
+    ),
+    'the newer signed head lands'
+  )
+
+  t.ok(
+    nominated.some((n) => b4a.equals(n.key, target.local.key)),
+    'the filtered hint nominated the author'
+  )
+  t.absent(mirror.writers.get(target.local.key), 'the nomination did not add a Writer')
+  t.is(mirror.writers.size, mirror.writers.maxUntrustedWriters, 'the capped table is unchanged')
+
+  const entry = await mirror.view.get(b4a.from('latest'))
+  t.is(decode(entry.value).target, 79, 'the signed tip landed')
+  t.absent(mirror.writers.get(target.local.key), 'discovery did not add the author')
+})
+
 test('untrusted-writers - concurrent hints for one trusted key keep one direct owner', async function (t) {
   const admin = await create(t)
   const target = await create(t, admin.key)
@@ -236,7 +572,7 @@ test('untrusted-writers - concurrent hints for one trusted key keep one direct o
   const ff = mirror.writers.hintedFastForward
   t.ok(ff !== null, 'one direct candidate is retained')
   t.is(ff.refs, 1, 'one reference for the direct owner')
-  t.is(ff.hinted, 40, 'the highest hinted length was merged')
+  t.is(ff.hinted, 0, 'the announced length was not kept as a fetch hint')
 
   landing.release()
 
@@ -576,9 +912,10 @@ test('untrusted-writers - a newer same-key hint during a landing is kept', async
   const data = target.store.replicate(true)
   const stream = mirror.replicate(false)
   data.pipe(stream).pipe(data)
+
+  let link = [data, stream]
   t.teardown(() => {
-    data.destroy()
-    stream.destroy()
+    for (const s of link) s.destroy()
   })
 
   mirror.writers.maxUntrustedWriters = mirror.writers.size
@@ -586,6 +923,12 @@ test('untrusted-writers - a newer same-key hint during a landing is kept', async
 
   mirror.writers.wakeup(target.local.key, target.local.length)
   await landing.started
+
+  // keep the newer metadata off the mirror until the first landing commits:
+  // otherwise the held landing picks up the later head and the next move is
+  // under the minimum gap
+  data.destroy()
+  stream.destroy()
 
   for (let i = 40; i < 80; i++) await target.append(encode({ target: i }))
 
@@ -608,6 +951,17 @@ test('untrusted-writers - a newer same-key hint during a landing is kept', async
   landing.release()
 
   await t.execution(
+    waitFor(() => moves.length >= 1, { timeout: 5000 }),
+    'the first head landed'
+  )
+
+  // now the newer metadata can arrive and the same key must still move again
+  const nextData = target.store.replicate(true)
+  const nextStream = mirror.replicate(false)
+  nextData.pipe(nextStream).pipe(nextData)
+  link = [nextData, nextStream]
+
+  await t.execution(
     waitFor(() => moves.length >= 2, { timeout: 5000 }),
     'both heads landed'
   )
@@ -620,10 +974,197 @@ test('untrusted-writers - a newer same-key hint during a landing is kept', async
   t.is(decode(entry.value).target, 79, 'the final value is the newer coordinate')
 
   await t.execution(
-    waitFor(() => [...mirror.writers.fastForwards.values()].every((ff) => !ff.direct)),
+    waitFor(() => [...mirror.writers.fastForwards.values()].every((ff) => !ff.directWatcher)),
     'the direct candidates were released'
   )
   t.absent(mirror.writers.hintedFastForward, 'the consumed direct ref was released')
+})
+
+// a delayed positive wakeup may imply signed metadata that has not arrived yet:
+// the seat gets one bounded grace, then the verified state decides
+test('untrusted-writers - a delayed-metadata grace expires without signed progress', async function (t) {
+  const admin = await create(t)
+  const target = await create(t, admin.key)
+  const mirror = await create(t, admin.key, {
+    isTrusted: (key) => b4a.equals(key, target.local.key)
+  })
+
+  await admin.append(encode({ addWriter: target.local.id, weight: 1 }))
+  await replicateAndSync(admin, target)
+  await replicateAndSync(admin, mirror)
+
+  for (let i = 0; i < 40; i++) await target.append(encode({ target: i }))
+
+  const data = target.store.replicate(true)
+  const stream = mirror.replicate(false)
+  data.pipe(stream).pipe(data)
+  t.teardown(() => {
+    data.destroy()
+    stream.destroy()
+  })
+
+  mirror.writers.maxUntrustedWriters = mirror.writers.size
+  mirror.writers.directGraceTimeout = 300
+
+  const landing = holdLanding(t, mirror)
+
+  mirror.writers.wakeup(target.local.key, target.local.length)
+  await landing.started
+
+  // a positive wakeup beyond the landing, with nothing signed for it yet
+  mirror.writers.wakeup(target.local.key, target.local.length + 40)
+
+  landing.release()
+
+  await t.execution(
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('no fast-forward')), 3000)
+      mirror.once('move-to', () => {
+        clearTimeout(timer)
+        resolve()
+      })
+    }),
+    'the signed head lands'
+  )
+
+  const ff = mirror.writers.hintedFastForward
+  t.ok(ff !== null, 'the unauthenticated announce keeps the seat for a bounded grace')
+  t.ok(ff.directWatcher, 'the seat has one watcher')
+
+  if (ff.directWatcher) {
+    t.is(ff.directWatcher.pending, false, 'the grace spends the announce signal')
+    t.ok(ff.directWatcher.grace !== null, 'one timer runs only after the landing')
+  }
+
+  await t.execution(
+    waitFor(() => mirror.writers.hintedFastForward === null),
+    'the grace expired without signed progress'
+  )
+
+  t.is(mirror.stats.fastForwards, 1, 'no second landing without signed progress')
+})
+
+// a trusted wakeup only says which key to inspect: the target is the signed
+// tip, so an empty core can still land once its peers bring the metadata
+test('untrusted-writers - a cold wakeup discovers the signed tip when peers arrive later', async function (t) {
+  const admin = await create(t)
+  const target = await create(t, admin.key)
+  const mirror = await create(t, admin.key, {
+    isTrusted: (key) => b4a.equals(key, target.local.key)
+  })
+
+  await admin.append(encode({ addWriter: target.local.id, weight: 1 }))
+  await replicateAndSync(admin, target)
+  await replicateAndSync(admin, mirror)
+
+  for (let i = 0; i < 40; i++) await target.append(encode({ target: i }))
+
+  mirror.writers.maxUntrustedWriters = mirror.writers.size
+
+  const hex = b4a.toHex(target.local.key)
+
+  // the one external hint arrives while the core is empty and no data peer exists
+  mirror.writers.wakeup(target.local.key, target.local.length)
+
+  let candidate = null
+  await waitFor(() => {
+    candidate = mirror.writers.fastForwards.get(hex)
+    return candidate !== undefined && candidate.directWatcher !== null
+  })
+
+  t.is(candidate.hinted, 0, 'the announced length was not kept as a fetch hint')
+  t.absent(mirror.writers.get(target.local.key), 'the wakeup did not add a Writer')
+  t.is(mirror.stats.fastForwards, 0, 'nothing landed without the signed data')
+
+  const data = target.store.replicate(true)
+  const stream = mirror.replicate(false)
+  data.pipe(stream).pipe(data)
+  t.teardown(() => {
+    data.destroy()
+    stream.destroy()
+  })
+
+  await t.execution(
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('no fast-forward')), 10_000)
+      mirror.once('move-to', () => {
+        clearTimeout(timer)
+        resolve()
+      })
+    }),
+    'the signed growth lands'
+  )
+
+  const entry = await mirror.view.get(b4a.from('latest'))
+  t.is(decode(entry.value).target, 39, 'the signed tip landed')
+  t.is(mirror.stats.fastForwards, 1, 'one ordinary fast-forward landed')
+  t.absent(mirror.writers.get(target.local.key), 'discovery did not add the target writer')
+
+  await waitFor(() => mirror.writers.fastForwards.get(hex) === undefined)
+  t.absent(mirror.writers.hintedFastForward, 'the direct candidate was released')
+})
+
+// a stored ordinary candidate may outlive the Writer that first noticed it; a
+// direct wakeup reuses it, but must still stay Writer-free and leave the
+// ordinary owner with its own reference and core
+test('untrusted-writers - a reused ordinary candidate stays Writer-free', async function (t) {
+  const admin = await create(t)
+  const target = await create(t, admin.key)
+  const mirror = await create(t, admin.key, {
+    isTrusted: (key) => b4a.equals(key, target.local.key)
+  })
+
+  await admin.append(encode({ addWriter: target.local.id, weight: 1 }))
+  await replicateAndSync(admin, target)
+  await replicateAndSync(admin, mirror)
+
+  for (let i = 0; i < 40; i++) await target.append(encode({ target: i }))
+
+  // drop the target's Writer, then retain its candidate the way a stamped owner would
+  const targetWriter = mirror.writers.get(target.local.key)
+  if (targetWriter !== null) await targetWriter.close()
+  mirror.writers.maxUntrustedWriters = mirror.writers.size
+
+  const id = b4a.toHex(target.local.key)
+  const ff = mirror.writers.refFastForward(target.local.key)
+
+  t.absent(ff.direct, 'the retained candidate is an ordinary one')
+  t.is(ff.refs, 1, 'the ordinary owner holds one reference')
+
+  mirror.writers.wakeup(target.local.key, target.local.length)
+
+  await waitFor(() => ff.refs === 2)
+  t.absent(mirror.writers.get(target.local.key), 'the wakeup did not add a Writer')
+  t.is(mirror.writers.size, mirror.writers.maxUntrustedWriters, 'the capped table is unchanged')
+
+  await t.execution(
+    waitFor(() => ff.directWatcher && ff.directWatcher.core !== null),
+    'the direct seat opened its own core'
+  )
+
+  const watcher = ff.directWatcher
+  t.ok(watcher, 'the direct seat is attached')
+  if (watcher === undefined) return
+
+  t.is(ff.hinted, 0, 'the announced length was not kept as a fetch hint')
+  t.ok(mirror.writers.hintedFastForwards.has(ff), 'the direct seat owns the candidate')
+
+  await mirror.writers.fastForwarded(ff, {
+    key: target.local.key,
+    length: target.local.length
+  })
+
+  t.absent(mirror.writers.hintedFastForwards.has(ff), 'the direct seat was released')
+  t.is(ff.refs, 1, 'the ordinary owner keeps its reference')
+  t.is(ff.isClosed, false, 'the shared candidate is still open')
+  t.is(mirror.writers.fastForwards.get(id), ff, 'the ordinary candidate is still tracked')
+  t.absent(ff.directWatcher, 'the direct discovery was detached')
+  t.is(watcher.core, null, 'its private core was closed')
+  t.is(watcher.activeRequests.length, 0, 'no pending direct requests remain')
+
+  mirror.writers.unrefFastForward(ff)
+  t.absent(mirror.writers.fastForwards.get(id), 'the ordinary ref closes the candidate')
+  t.is(ff.isClosed, true)
 })
 
 test('untrusted-writers - a refused hint stays untrusted', async function (t) {
@@ -659,6 +1200,114 @@ test('untrusted-writers - a refused hint stays untrusted', async function (t) {
   const entry = await admin.view.get(b4a.from('latest'))
   t.alike(decode(entry.value), { local: 'still' }, 'the local writer still appends')
 })
+
+// a local core double for the direct-watcher timing tests: tip blocks are
+// supplied by the test, and a block read that cannot be served yet stays
+// pending until the test settles it
+function directCoreRig(t, key, length = 0) {
+  const WriterFastForward = require('../lib/fast-forward.js')
+  const encoding = require('../lib/encoding.js')
+  const listeners = new Set()
+  const pending = []
+  const reads = []
+
+  function block(at) {
+    return encoding.encodeOplog({
+      version: 4,
+      timestamp: 0,
+      links: [],
+      batch: null,
+      views: { flushes: at, system: { key, start: 0, length: 1 } },
+      trusted: null,
+      witness: null,
+      approvals: null,
+      optimistic: false,
+      value: null,
+      hash: null,
+      weightHint: 0,
+      drift: 0
+    })
+  }
+
+  const core = {
+    length,
+    blocks: new Map(),
+    pending,
+    reads,
+    block,
+    ready: () => Promise.resolve(),
+    close: () => Promise.resolve(),
+    on(name, fn) {
+      listeners.add(fn)
+    },
+    off(name, fn) {
+      listeners.delete(fn)
+    },
+    get(index, opts) {
+      reads.push(index)
+      if (core.blocks.has(index)) return Promise.resolve(core.blocks.get(index))
+
+      return new Promise((resolve, reject) => {
+        const ref = {
+          index,
+          session: opts.activeRequests,
+          resolve,
+          context: {
+            replicator: { queueUpdateAll() {} },
+            detach(self, err) {
+              const i = pending.indexOf(self)
+              if (i !== -1) pending.splice(i, 1)
+              const j = ref.session.indexOf(self)
+              if (j !== -1) ref.session.splice(j, 1)
+              reject(err || new Error('cancelled'))
+            }
+          }
+        }
+
+        pending.push(ref)
+        opts.activeRequests.push(ref)
+      })
+    },
+    settle(index, value) {
+      const i = pending.findIndex((ref) => ref.index === index)
+      if (i === -1) return false
+
+      const [ref] = pending.splice(i, 1)
+      const j = ref.session.indexOf(ref)
+      if (j !== -1) ref.session.splice(j, 1)
+      ref.resolve(value)
+      return true
+    },
+    append(value) {
+      core.blocks.set(core.length, value)
+      core.length++
+      for (const fn of listeners) fn()
+    },
+    grow() {
+      core.length++
+      for (const fn of listeners) fn()
+    }
+  }
+
+  const writers = {
+    auto: { openCore: () => core },
+    directGraceTimeout: 25,
+    released: [],
+    graces: [],
+    rankFastForwards() {},
+    _releaseDirect(writerFastForward) {
+      writers.released.push(writerFastForward)
+    },
+    _graceDirect(watcher, at) {
+      writers.graces.push({ watcher, length: at })
+    }
+  }
+
+  const ff = new WriterFastForward(writers, key, b4a.toHex(key), 0, true)
+  t.teardown(() => ff.close())
+
+  return { ff, core, writers }
+}
 
 function holdLanding(t, auto) {
   let release = null
@@ -715,4 +1364,12 @@ test('untrusted-writers - close settles while a hint trust check hangs', async f
   await new Promise((resolve) => setImmediate(resolve))
 
   t.absent(mirror.writers.get(candidate), 'the closed instance opened nothing')
+  t.absent(
+    mirror.writers.fastForwards.get(b4a.toHex(candidate)),
+    'the closed instance kept no candidate'
+  )
+  t.absent(
+    [...mirror.writers.hintedFastForwards].some((ff) => b4a.equals(ff.key, candidate)),
+    'the closed instance kept no direct owner'
+  )
 })
