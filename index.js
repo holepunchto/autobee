@@ -1432,9 +1432,8 @@ module.exports = class Autobee extends ReadyResource {
         this._workingBee.move(t.view)
         this._needsUpdate = true
 
-        // what is still to come is sorted into what we undid, so that is undone once.
-        // a guess: every batch is still sorted on its own when its turn comes, so it
-        // never waits on the network, and a weight an earlier batch raises costs an undo
+        // what is still to come is sorted into what we undid, so the tip is undone once
+        // a round: an unreadable claim does not count, a weight raised mid-round costs one
         const pending = stack.reverse()
         for (const b of pending) await this._resolveWeight(b, false)
 
