@@ -547,6 +547,12 @@ for (const stage of ['_walk', '_download']) {
     t.ok(b.system.flushes - a.system.flushes > WriterFastForward.MIN_GAP, 'far ahead')
     join()
 
+    // the generation of every landing a takes: catching up may cost one hop or
+    // two (the 20-round lead is barely past MIN_GAP, and the first candidate
+    // can be stale by the time it lands), so the COUNT is timing-dependent -
+    // what must hold is that none of them is how a reaches the new generation
+    const landings = []
+    a.on('move-to', () => landings.push(a.system.version))
     t.ok(await until([a, b, c], () => a.stats.fastForwards > 0), 'a landed on the old head')
     t.absent(remapper.destroyed, 'the remap was restarted, not replaced')
     t.absent(a._remapFailed, 'the cancelled stage is not a failure')
@@ -554,7 +560,10 @@ for (const stage of ['_walk', '_download']) {
     t.ok(await landed([a, b, c]), 'every peer is on the remapped generation')
     t.ok(remapper.finished && remapper.mappings !== null, 'by the same remap finishing')
     t.ok(a.remapped)
-    t.is(a.stats.fastForwards, 1)
+    t.ok(
+      landings.every((v) => v < MAPPED_AUTOBEE_VERSION),
+      'a reached the new generation by its remap, never by a landing'
+    )
     for (const peer of [b, c]) t.is(peer.stats.fastForwards, 1, 'landed on the writer')
     t.ok(await same(a, b, c), 'the views agree')
   })
