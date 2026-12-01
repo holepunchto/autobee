@@ -1,6 +1,18 @@
 const test = require('brittle')
 const b4a = require('b4a')
-const { create, replicate, replicateAndSync, encode, decode, same, waitFor } = require('./helpers')
+const Corestore = require('corestore')
+const Autobee = require('../index.js')
+const encoding = require('../lib/encoding.js')
+const {
+  create,
+  replicate,
+  replicateAndSync,
+  encode,
+  decode,
+  same,
+  waitFor,
+  apply
+} = require('./helpers')
 
 test('batch - single writer multi-value append', async function (t) {
   const auto1 = await create(t)
@@ -374,4 +386,262 @@ test('batch - writer removed mid-batch-sequence', async function (t) {
   const info = await auto1.system.get(auto2.local.key)
   t.ok(info, 'writer info exists')
   t.ok(info.isRemoved, 'auto2 is marked as removed')
+})
+
+test('batch - buffers in order and holds off other appends until flush', async function (t) {
+  const auto = await create(t)
+  const start = auto.local.length
+  const batch = auto.batch()
+  const first = await batch.append(encode({ value: 'first' }))
+
+  t.is(first, start + 1, 'the first value projects the next local length')
+  t.is(auto.local.length, start, 'buffering writes nothing')
+
+  const plain = auto.append(encode({ value: 'plain' }))
+  const array = auto.append([encode({ value: 'array-1' }), encode({ value: 'array-2' })])
+  const other = auto.batch()
+  const otherAppend = other.append(encode({ value: 'other' }))
+
+  await auto.update()
+  t.is(auto.local.length, start, 'contenders wait while the batch is held')
+
+  const second = await batch.append(encode({ value: 'second' }))
+  t.is(second, first + 1, 'later values keep the reserved order')
+  await batch.flush()
+  await Promise.all([plain, array, otherAppend])
+  await other.flush()
+
+  const firstValue = decode(encoding.decodeOplog(await auto.local.get(first - 1)).value).value
+  const secondValue = decode(encoding.decodeOplog(await auto.local.get(first)).value).value
+  t.alike([firstValue, secondValue], ['first', 'second'], 'the batch landed first and in order')
+  t.is(auto.local.length, start + 6, 'the contenders followed')
+})
+
+test('batch - close discards buffered values and empty flushes write nothing', async function (t) {
+  const auto = await create(t)
+  const start = auto.local.length
+  t.is(await auto.batch().flush(), null, 'an untouched empty flush writes nothing')
+
+  const discarded = auto.batch()
+  await discarded.append(encode({ value: 'discarded' }))
+  await discarded.close()
+  t.is(auto.local.length, start, 'close discarded the buffered value')
+  await t.exception(discarded.flush(), /closed/i)
+
+  await auto.append(encode({ value: 'kept' }))
+  t.is(auto.local.length, start + 1, 'the writer is free again')
+})
+
+test('batch - close settles a queued wait before the holder releases, leaving a successor', async function (t) {
+  const auto = await create(t)
+  const start = auto.local.length
+  const held = auto.batch()
+  await held.ready()
+
+  const cancelled = auto.batch()
+  const cancelledAppend = cancelled.append(encode({ value: 'cancelled' })).catch((err) => err)
+  const successor = auto.batch()
+  const successorAppend = successor.append(encode({ value: 'successor' }))
+
+  await cancelled.close()
+  t.ok(/closed/i.test((await cancelledAppend).message), 'the queued append settles closed')
+  t.is(auto.local.length, start, 'the holder still owns the writer')
+
+  await held.close()
+
+  const position = await successorAppend
+  t.is(position, start + 1, 'the successor acquired after the cancelled waiter')
+  t.is(await successor.flush(), start + 1, 'the successor flushed once')
+  t.alike(
+    decode(encoding.decodeOplog(await auto.local.get(position - 1)).value),
+    { value: 'successor' },
+    'the successor persisted its value'
+  )
+})
+
+test('batch - close settles a startup wait before boot finishes, then writes work', async function (t) {
+  const store = new Corestore(await t.tmp(), { manifestVersion: 2 })
+  const boot = Promise.withResolvers()
+
+  const auto = new Autobee(store.session(), null, {
+    bootstrapWeight: 3,
+    apply,
+    wait: () => boot.promise
+  })
+
+  t.teardown(async () => {
+    boot.resolve()
+    await auto.close()
+    await store.close()
+  })
+
+  const batch = auto.batch()
+  const opening = batch.ready().catch((err) => err)
+  const appending = batch.append(encode({ value: 'never' })).catch((err) => err)
+
+  // the boot barrier stays closed. one macrotask drains the acquisition
+  // microtasks, so _open parks on the boot guard before close cancels it
+  await new Promise(setImmediate)
+  t.absent(auto.local, 'boot is still blocked')
+
+  // the boot barrier stays closed: close must not wait for it
+  await batch.close()
+  t.ok(/closed/i.test((await opening).message), 'ready settles before boot completes')
+  t.ok(/closed/i.test((await appending).message), 'append settles before boot completes')
+
+  boot.resolve()
+  await auto.ready()
+  await auto.append(encode({ value: 'after' }))
+
+  t.is(auto.local.length, 1, 'the next write succeeds after boot')
+  t.alike(
+    decode(encoding.decodeOplog(await auto.local.get(0)).value),
+    { value: 'after' },
+    'only the next write persisted'
+  )
+})
+
+test('batch - close settles a rotation wait before rotation finishes, then writes work', async function (t) {
+  const auto = await create(t)
+  await auto.append(encode({ value: 'seed' }))
+
+  const target = auto.store.get({ name: 'cancelled-rotation' })
+  await target.ready()
+
+  const setUserData = auto.bootstrap.setUserData
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  let paused = false
+
+  auto.bootstrap.setUserData = async function (...args) {
+    if (!paused && args[0] === 'autobee/local') {
+      paused = true
+      entered.resolve()
+      await release.promise
+    }
+    return setUserData.apply(this, args)
+  }
+
+  try {
+    const setting = auto.setLocal(target.key)
+    await entered.promise
+
+    const batch = auto.batch({ optimistic: true })
+    const appending = batch.append(encode({ value: 'cancelled' })).catch((err) => err)
+
+    // the rotation gate stays closed. one macrotask drains the acquisition
+    // microtasks, so _open parks on the rotation wait before close cancels it
+    await new Promise(setImmediate)
+
+    await batch.close()
+    t.ok(/closed/i.test((await appending).message), 'append settles while the rotation is paused')
+    t.is(auto.local.length, 0, 'the cancelled value was not written')
+
+    release.resolve()
+    await setting
+
+    t.alike(auto.local.key, target.key, 'the rotation completed')
+    t.is(auto.local.length, 0, 'the cancelled batch wrote nothing to the rotated core')
+
+    await auto.append(encode({ value: 'after' }), { optimistic: true })
+    t.is(auto.local.length, 1, 'the next write succeeds on the rotated core')
+    t.alike(
+      decode(encoding.decodeOplog(await auto.local.get(0)).value),
+      { value: 'after' },
+      'only the next write persisted'
+    )
+  } finally {
+    auto.bootstrap.setUserData = setUserData
+    release.resolve()
+  }
+})
+
+test('batch - a full 1024 value flush replicates as one apply', async function (t) {
+  let applied = []
+  const auto1 = await create(t)
+  const auto2 = await create(t, auto1.key, {
+    fastForward: false,
+    apply: async function (nodes, view, host) {
+      applied.push(nodes.map((node) => decode(node.value)))
+      await apply(nodes, view, host)
+    }
+  })
+
+  await auto1.append(encode({ addWriter: auto2.local.id }))
+  await replicateAndSync(auto1, auto2)
+  applied = []
+  const records = Array.from({ length: 1024 }, (_, i) => ({ value: 'value-' + i }))
+  const start = auto1.local.length
+  const batch = auto1.batch()
+  const positions = []
+  for (const record of records) positions.push(await batch.append(encode(record)))
+
+  const expected = records.map((_, i) => start + i + 1)
+  t.alike(positions, expected, 'positions follow the local start')
+  t.is(auto1.local.length, start, 'nothing is written before flush')
+  await t.exception(batch.append(encode({ value: 'overflow' })), /1024/)
+  t.is(await batch.flush(), start + records.length, 'the flush covers the full batch')
+  await replicateAndSync(auto1, auto2)
+  t.is(applied.length, 1, 'the reader applied the batch once')
+  t.alike(applied[0], records, 'every record applied in order')
+})
+
+test('batch - an update hook can buffer the next batch before the flush returns', async function (t) {
+  let armed = false
+  let next = null
+  let position = null
+  const { promise: entered, resolve: enter } = Promise.withResolvers()
+  const { promise: held, resolve: release } = Promise.withResolvers()
+
+  const auto = await create(t, {
+    update: async function () {
+      if (!armed) return
+      armed = false
+      try {
+        next = auto.batch()
+        position = await Promise.race([
+          next.append(encode({ value: 'next' })),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('hook stalled')), 1000))
+        ])
+      } finally {
+        enter()
+      }
+
+      await held
+    }
+  })
+
+  armed = true
+  const batch = auto.batch()
+  const first = await batch.append(encode({ value: 'first' }))
+  const flushing = batch.flush()
+
+  await entered
+  t.is(position, first + 1, 'the hook buffered the next append')
+  const settled = await Promise.race([flushing, new Promise((resolve) => setTimeout(resolve, 50))])
+  t.is(settled, undefined, 'the first flush waits for the hook')
+
+  release()
+  t.is(await flushing, first, 'the first flush resolves after the hook')
+  t.is(await next.flush(), first + 1, 'the next batch flushes after the hook')
+})
+
+test('batch - a local write failure rejects the flush and persists nothing', async function (t) {
+  const auto = await create(t)
+  auto.on('error', () => {})
+
+  const start = auto.local.length
+  const batch = auto.batch()
+  await batch.append(encode({ value: 'lost' }))
+
+  const append = auto.local.append
+  auto.local.append = () => Promise.reject(new Error('disk full'))
+
+  try {
+    await t.exception(batch.flush(), /disk full/)
+  } finally {
+    auto.local.append = append
+  }
+
+  t.is(auto.local.length, start, 'the failed commit persisted nothing')
 })

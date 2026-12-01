@@ -1,6 +1,6 @@
 const test = require('brittle')
 const b4a = require('b4a')
-const { create, replicate, replicateAndSync, sync, encode, same } = require('./helpers')
+const { create, replicate, replicateAndSync, sync, encode, decode, same } = require('./helpers')
 
 test('acking - untrusted writer never acks', async function (t) {
   const auto1 = await create(t)
@@ -154,4 +154,30 @@ test('acking - re-evaluated after a fast-forward', async function (t) {
   t.ok(auto2._acking, 'acking after the fast-forward')
 
   await sync(auto1, auto2)
+})
+
+test('acking - a held batch defers acks but not remote applies', async function (t) {
+  const auto1 = await create(t)
+  const auto2 = await create(t, auto1.key, {
+    ackThreshold: 1,
+    isTrusted: (key) => !b4a.equals(key, auto1.local.key)
+  })
+  await auto1.append(encode({ addWriter: auto2.local.id }))
+  await replicateAndSync(auto1, auto2)
+
+  const length = auto2.local.length
+  const batch = auto2.batch()
+  await batch.ready()
+
+  await auto1.append(encode({ msg: 'remote' }))
+  await replicateAndSync(auto1, auto2)
+  t.is(auto2.local.length, length, 'no ack while the batch is held')
+  const latest = decode((await auto2.view.get(b4a.from('latest'))).value)
+  t.is(latest.msg, 'remote', 'the remote write applied')
+
+  const acked = new Promise((resolve) => auto2.once('appending', resolve))
+  await batch.close()
+  t.is((await acked).length, 1, 'the ack appended on release')
+  await auto2.update()
+  t.is(auto2.local.length, length + 1, 'the ack landed')
 })

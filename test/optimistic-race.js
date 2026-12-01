@@ -1,5 +1,6 @@
 const test = require('brittle')
 const b4a = require('b4a')
+const encoding = require('../lib/encoding.js')
 const { create, replicate, replicateAndSync, sync, encode, decode } = require('./helpers')
 
 test('optimistic - basic flow', async function (t) {
@@ -7,7 +8,11 @@ test('optimistic - basic flow', async function (t) {
   const auto2 = await create(t, auto1.key)
 
   await auto1.append(encode({ hello: 'world' }))
-  await auto2.append(encode({ test: 42, addWriter: auto2.local.id }), { optimistic: true })
+  // the system must have a head before an unknown writer can emit optimistically
+  await replicateAndSync(auto1, auto2)
+  const batch = auto2.batch({ optimistic: true })
+  await batch.append(encode({ test: 42, addWriter: auto2.local.id }))
+  await batch.flush()
 
   const done = replicate(auto1, auto2)
   await auto1.wakeup({ key: auto2.local.key, length: auto2.local.length })
@@ -25,6 +30,7 @@ test('optimistic - unacked op from an unknown writer is consumed', async functio
   const auto2 = await create(t, auto1.key)
 
   await auto1.append(encode({ hello: 'world' }))
+  await replicateAndSync(auto1, auto2)
   await auto2.append(encode({ test: 42 }), { optimistic: true })
 
   const done = replicate(auto1, auto2)
@@ -63,6 +69,7 @@ test('optimistic - apply throwing on an optimistic op is fatal like any other no
   auto1.on('error', (err) => errors.push(err))
 
   await auto1.append(encode({ hello: 'world' }))
+  await replicateAndSync(auto1, auto2)
   await auto2.append(encode({ boom: true }), { optimistic: true })
 
   const done = replicate(auto1, auto2)
@@ -82,16 +89,30 @@ test('optimistic - apply throwing on an optimistic op is fatal like any other no
   t.is(errors[0].message, 'apply bug')
 })
 
-test('optimistic - non-optimistic follow-up from a consumed writer does not apply', async function (t) {
+test('optimistic - a plain follow-up from a consumed writer is refused and never applies', async function (t) {
   const auto1 = await create(t)
   const auto2 = await create(t, auto1.key)
 
   await auto1.append(encode({ hello: 'world' }))
+  await replicateAndSync(auto1, auto2)
 
-  // the optimistic op never grants the writer, so the plain op behind it must
-  // stay out of apply. appended before the writer learns it is not writable
+  // the optimistic op never grants the writer, so the producer refuses a plain op
   await auto2.append(encode({ msg: 'optimistic' }), { optimistic: true })
-  await auto2.append(encode({ msg: 'plain' }))
+  const length = auto2.local.length
+  await t.exception(auto2.append(encode({ msg: 'plain' })), /Not writable/)
+  t.is(auto2.local.length, length, 'the plain op was never written')
+
+  // the optimistic op still applies and is recorded before any legacy block
+  await replicateAndSync(auto1, auto2)
+  const info = await auto1.system.get(auto2.local.key)
+  t.alike(decode((await auto1.bee.get(b4a.from('latest'))).value), { msg: 'optimistic' })
+  t.is(info.length, 1, 'only the optimistic op was recorded')
+  t.ok(info.isRemoved, 'writer is recorded as removed')
+
+  // a pre-scope-lock producer could still write it, so emulate that persisted follow-up
+  const block = encoding.encodeValue(encode({ msg: 'plain' }))
+  await auto2.local.append(block)
+  t.is(auto2.local.length, length + 1, 'the legacy follow-up is on the writer core')
 
   const done = replicate(auto1, auto2)
   await auto1.wakeup({ key: auto2.local.key, length: auto2.local.length })
@@ -105,10 +126,64 @@ test('optimistic - non-optimistic follow-up from a consumed writer does not appl
 
   done()
 
+  const writer = auto1.writers.get(auto2.local.key)
+  const plain = encoding.decodeOplog(await writer.core.get(1))
+  const latest = decode((await auto1.bee.get(b4a.from('latest'))).value)
+  t.is(writer.core.length, 2, 'the peer replicated both blocks')
+  t.is(decode(plain.value).msg, 'plain', 'the persisted plain follow-up was seen')
+  t.is(latest.msg, 'optimistic', 'but it was not applied')
+  t.ok((await auto1.system.get(auto2.local.key)).isRemoved, 'the writer stays removed')
+})
+
+test('optimistic - replication does not resurrect a rejected optimistic value', async function (t) {
+  const auto1 = await create(t)
+  const auto2 = await create(t, auto1.key)
+
+  // no system head yet: the unadded writer cannot emit an admissible node
+  const batch = auto2.batch({ optimistic: true })
+  await batch.append(encode({ msg: 'rejected' }))
+  await t.exception(batch.flush(), /Batch flush failed/)
+  t.is(auto2.local.length, 0, 'the failed flush persisted nothing')
+
+  await auto1.append(encode({ hello: 'world' }))
+  await replicateAndSync(auto1, auto2)
+  t.is(auto2.local.length, 0, 'replication did not resurrect the rejected value')
+
+  const retry = auto2.batch({ optimistic: true })
+  const position = await retry.append(encode({ msg: 'retry' }))
+  t.is(position, 1, 'the retry projects the next position')
+  t.is(await retry.flush(), 1, 'the retry writes once')
+  t.is(auto2.local.length, 1, 'only the retry persisted')
+
+  const done = replicate(auto1, auto2)
+  await auto1.wakeup({ key: auto2.local.key, length: auto2.local.length })
+  await sync(auto1, auto2)
+  done()
+
   const info = await auto1.system.get(auto2.local.key)
-  t.alike(decode((await auto1.bee.get(b4a.from('latest'))).value), { msg: 'optimistic' })
-  t.is(info.length, 1, 'only the optimistic op was recorded')
-  t.ok(info.isRemoved, 'writer is recorded as removed')
+  t.is(info.length, 1, 'the host recorded only the retry')
+})
+
+test('optimistic - a grant does not resurrect a rejected value when optimism is disabled', async function (t) {
+  const auto1 = await create(t)
+  const auto2 = await create(t, auto1.key, { optimistic: false })
+
+  await auto1.append(encode({ hello: 'world' }))
+  await replicateAndSync(auto1, auto2)
+
+  await t.exception(
+    auto2.append(encode({ msg: 'rejected' }), { optimistic: true }),
+    /Batch flush failed/
+  )
+  t.is(auto2.local.length, 0, 'the failed append persisted nothing')
+
+  await auto1.append(encode({ addWriter: auto2.local.id }))
+  await replicateAndSync(auto1, auto2)
+  t.ok(auto2.writable, 'the writer is granted')
+  t.is(auto2.local.length, 0, 'the grant did not resurrect the rejected value')
+
+  await auto2.append(encode({ msg: 'retry' }))
+  t.is(auto2.local.length, 1, 'the retry persists exactly once')
 })
 
 test('optimistic - acked but never added writer is recorded as removed', async function (t) {
@@ -126,6 +201,7 @@ test('optimistic - acked but never added writer is recorded as removed', async f
   const auto2 = await create(t, auto1.key, { apply })
 
   await auto1.append(encode({ hello: 'world' }))
+  await replicateAndSync(auto1, auto2)
   await auto2.append(encode({ msg: 'acked', ack: true }), { optimistic: true })
 
   const done = replicate(auto1, auto2)
@@ -167,6 +243,7 @@ test('optimistic - acked writer can keep sending acked ops', async function (t) 
   const auto2 = await create(t, auto1.key, { apply })
 
   await auto1.append(encode({ hello: 'world' }))
+  await replicateAndSync(auto1, auto2)
   await auto2.append(encode({ msg: 'first', ack: true }), { optimistic: true })
 
   const done = replicate(auto1, auto2)
@@ -237,6 +314,7 @@ test('optimistic - stability test (multiple iterations)', async function (t) {
     const auto2 = await create(t, auto1.key)
 
     await auto1.append(encode({ hello: 'world' }))
+    await replicateAndSync(auto1, auto2)
     await auto2.append(encode({ test: i, addWriter: auto2.local.id }), { optimistic: true })
 
     const done = replicate(auto1, auto2)
@@ -259,6 +337,7 @@ test('optimistic - concurrent writers', async function (t) {
   const auto3 = await create(t, auto1.key)
 
   await auto1.append(encode({ hello: 'world' }))
+  await replicateAndSync(auto1, auto2, auto3)
 
   await Promise.all([
     auto2.append(encode({ test: 2, addWriter: auto2.local.id }), { optimistic: true }),
@@ -291,6 +370,7 @@ test('optimistic - multiple batches from one writer', async function (t) {
   const auto2 = await create(t, auto1.key)
 
   await auto1.append(encode({ hello: 'world' }))
+  await replicateAndSync(auto1, auto2)
 
   // Multiple optimistic appends
   for (let i = 0; i < 10; i++) {
