@@ -581,6 +581,9 @@ test('batch - a full 1024 value flush replicates as one apply', async function (
   t.is(auto1.local.length, start, 'nothing is written before flush')
   await t.exception(batch.append(encode({ value: 'overflow' })), /1024/)
   t.is(await batch.flush(), start + records.length, 'the flush covers the full batch')
+  const repeated = await batch.flush().catch((err) => err)
+  t.is(repeated, start + records.length, 'a repeated flush shares the first result')
+  t.is(auto1.local.length, start + records.length, 'the repeated flush wrote nothing more')
   await replicateAndSync(auto1, auto2)
   t.is(applied.length, 1, 'the reader applied the batch once')
   t.alike(applied[0], records, 'every record applied in order')
@@ -644,4 +647,11 @@ test('batch - a local write failure rejects the flush and persists nothing', asy
   }
 
   t.is(auto.local.length, start, 'the failed commit persisted nothing')
+
+  const repeated = await batch.flush().catch((err) => err)
+  t.ok(
+    /disk full/.test(repeated.message),
+    'a repeated flush shares the original error, not the closure'
+  )
+  t.is(auto.local.length, start, 'the repeated flush persisted nothing')
 })
