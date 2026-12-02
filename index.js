@@ -136,6 +136,10 @@ module.exports = class Autobee extends ReadyResource {
 
     this._draining = null
 
+    // an apply round can undo work: its implicit landings are ranked against
+    // the flush count the system had before the undo, null outside the round
+    this._undoFloor = null
+
     this.legacyViews = handlers.legacyViews || []
 
     // the guards may be destroyed before anyone waits on them
@@ -235,8 +239,13 @@ module.exports = class Autobee extends ReadyResource {
     if (this._acking) this.bumpSoon()
   }
 
-  isLocalTrusted() {
-    return this.trusted.isTrusted(this.local.key, this._workingView.view)
+  async isLocalTrusted() {
+    const epoch = this.trusted.epoch
+    const trusted = await this.trusted.isTrusted(this.local.key, this._workingView.view)
+
+    // a lookup from before an undo does not decide the local writer now
+    if (epoch !== this.trusted.epoch && !this.trusted.isPinned(this.local.key)) return false
+    return trusted
   }
 
   async _updateAcking() {
@@ -1356,7 +1365,19 @@ module.exports = class Autobee extends ReadyResource {
     return this.system.flushes - this._ackFlushes
   }
 
-  async _bumpPendingWriters({ local = false } = {}) {
+  async _bumpPendingWriters(opts) {
+    // an undo in the round rewinds the system, so the round ranks its implicit
+    // landings against the count it started with, not just the rewound one
+    this._undoFloor = 0
+
+    try {
+      return await this._drainPendingWriters(opts)
+    } finally {
+      this._undoFloor = null
+    }
+  }
+
+  async _drainPendingWriters({ local = false } = {}) {
     if (!local && this._catchupMigratedNodes !== null) {
       const updated = await this._bumpMigratedWriters()
       this._catchupMigratedNodes = null
@@ -1412,10 +1433,20 @@ module.exports = class Autobee extends ReadyResource {
 
     if (t.undo) {
       this.stats.undos++
-      this.trusted.clear()
+      // the rewind is what makes a previously equal or stale head look ahead:
+      // rank this round's implicit landings against the pre-undo flush count
+      if (this._undoFloor !== null) {
+        this._undoFloor = Math.max(this._undoFloor, this.system.flushes)
+      }
+      // no old-view trust answer may be admitted while the undo restores the view
+      this.trusted.pause()
       t.view = await this.system.undo(t.undo)
 
-      await this.writers.moved()
+      // the restored view is current now: move before trust can decide again.
+      // the caller repeats this move after we return; the same root is a no-op
+      // for hyperbee2, including an empty one, so only this first move is real.
+      this._workingBee.move(t.view)
+      await this._finishUndo()
     }
 
     return t
@@ -1703,26 +1734,34 @@ module.exports = class Autobee extends ReadyResource {
     const from = this.system.bee.head()
     const to = head
 
-    this.system.bee.move(head)
-    await this.system.reset()
-    if (this.system.migration) await this._runMigration()
+    // pressure applied while we reset and clean up may not displace the
+    // challenger whose same-key follow-up is still in flight
+    this.writers.landing = ff
 
-    this.bee.move(this.system.view)
-    this._workingBee.move(this.system.view)
+    try {
+      this.system.bee.move(head)
+      await this.system.reset()
+      if (this.system.migration) await this._runMigration()
 
-    if (this.system.version < MAPPED_AUTOBEE_VERSION) this.remapped = false
-    this._remapFailed = false
+      this.bee.move(this.system.view)
+      this._workingBee.move(this.system.view)
 
-    // a remap that already ended is replaced, a cancelled one picks up from here
-    if (this._remapper !== null && this._remapper.finished) this._remapper = null
-    if (!this.remapped && this._remapper === null) this._startRemap()
+      if (this.system.version < MAPPED_AUTOBEE_VERSION) this.remapped = false
+      this._remapFailed = false
 
-    this._approvalCheck = true
+      // a remap that already ended is replaced, a cancelled one picks up from here
+      if (this._remapper !== null && this._remapper.finished) this._remapper = null
+      if (!this.remapped && this._remapper === null) this._startRemap()
 
-    // process any wakeup while fast-forward itself was in flight
-    await this._applyWakeupHints()
+      this._approvalCheck = true
 
-    await this.writers.fastForwarded(ff, reached)
+      // process any wakeup while fast-forward itself was in flight
+      await this._applyWakeupHints()
+
+      await this.writers.fastForwarded(ff, reached)
+    } finally {
+      if (this.writers.landing === ff) this.writers.landing = null
+    }
 
     this._wakeup.announceReached(reached.key, reached.length)
 
@@ -1742,6 +1781,17 @@ module.exports = class Autobee extends ReadyResource {
 
     this.stats.fastForwards++
     this.emit('move-to', to, from)
+  }
+
+  // the undo restored the view and moved onto it: trust, the writers and the
+  // candidates may decide against the current view again
+  async _finishUndo() {
+    this.trusted.resume()
+    await this.writers.moved()
+
+    // an invalidated direct head fell back to the last ordinary one: let it
+    // inflate again now that the restored view decides
+    this.writers.rankFastForwards()
   }
 
   replay() {
