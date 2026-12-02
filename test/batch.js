@@ -714,48 +714,40 @@ test('batch - a local write failure rejects the flush and persists nothing', asy
 })
 
 test('batch - a rejected batch is not resurrected by a later clock catch-up', async function (t) {
-  const realNow = Date.now
-  // close enough to the forward gate that the cutoff crosses mid-run
+  // close enough to the forward gate that a stamped run can cross it
   const skew = 2 * 60 * 60 * 1000 - 10_000
 
-  const auto = await create(t, { now: () => realNow() + skew })
+  const auto = await create(t, { now: () => Date.now() + skew })
   const writer = auto.writers.localWriter
   const getQueuedNode = writer._getQueuedNode
   const batch = auto.batch()
   let checked = 0
-  let behind = false
 
   await batch.append(encode({ value: 'blocked' }))
   await batch.append(encode({ value: 'blocked too' }))
 
-  // the wall clock drops while the run is checked and is back on the next
-  // pass: its first node passes the gate, the next one crosses the cutoff
+  // the second queued node is read once as if it were stamped past the forward
+  // gate: its first node passes and the next one is refused mid-run. Only the
+  // read is forward, so the queued nodes stay admissible on a later pass and
+  // the retry below runs under the real clock
   writer._getQueuedNode = function (seq, ...args) {
     const node = getQueuedNode.call(this, seq, ...args)
-    if (!node) return node
-    behind = ++checked === 2
-    return node
+    if (!node || ++checked !== 2) return node
+    return { ...node, timestamp: Date.now() + skew + 20_000 }
   }
-  Date.now = () => (behind ? realNow() - 20_000 : realNow())
 
   try {
     // the whole stamped run is ahead of the reader: the forward gate refuses it
     // and drops it as one batch, so nothing is seeded for a later catch-up
     await t.exception(within(batch.flush()), /Batch flush failed/)
   } finally {
-    Date.now = realNow
     writer._getQueuedNode = getQueuedNode
   }
   t.is(auto.local.length, 0, 'the forward gate persisted nothing')
 
-  // the wall clock catches up: the gate now accepts the stamp. The rejected
+  // a later pass under the real clock accepts the queued nodes. The rejected
   // run must be gone, so only the retry is on disk.
-  Date.now = () => realNow() + skew
-  try {
-    await auto.append(encode({ value: 'blocked' }))
-  } finally {
-    Date.now = realNow
-  }
+  await auto.append(encode({ value: 'blocked' }))
 
   t.is(auto.local.length, 1, 'only the retry persisted')
   t.alike(
@@ -766,10 +758,10 @@ test('batch - a rejected batch is not resurrected by a later clock catch-up', as
 
   // a real maintenance ack stamped beyond the gate queues before a marked run:
   // the run cannot pass the ack and must settle without the ack being dropped
-  auto._now = () => realNow() + 3 * 60 * 60 * 1000
+  auto._now = () => Date.now() + 3 * 60 * 60 * 1000
   auto._forceAck = true
   await within(auto._appendAck())
-  auto._now = () => realNow() + skew
+  auto._now = () => Date.now() + skew
 
   const ack = writer.queue[0]
   t.is(writer.queue.length, 1, 'the clock-refused ack is queued ahead of the run')
