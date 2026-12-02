@@ -181,27 +181,37 @@ deferred until it releases. Replication and apply keep running. Buffering does
 not read links, the clock, witnesses or approvals: `flush()` prepares those
 once.
 
-`batch.flush()` freezes the batch and runs once, sharing its result with any
-later callers. It writes the buffered values as one multi-value batch and
-resolves to the last 1-based local length, or `null` when nothing was buffered.
-The returned length means the blocks were physically persisted on the pinned
-core. It rejects if validation, permission, preparation or the commit fails, if
-the drain did not persist the whole batch, or if the db is interrupted or
-closed. An untouched empty flush returns `null` without acquiring the writer or
-requiring permission; an empty flush that already started acquiring waits for
-the acquisition and releases it.
+`batch.flush()` freezes the batch and runs once, sharing its result - including
+the first rejection - with any later callers. It writes the buffered values as
+one multi-value batch and resolves to the last 1-based local length, or `null`
+when nothing was buffered. The returned length means the blocks were physically
+persisted on the pinned core. It rejects if validation, permission, preparation
+or the commit fails, if the batch can no longer be persisted, or if the db is
+interrupted or closed. While the reader is still waiting on a link or a later
+round it keeps waiting instead of rejecting work that may still land. An
+untouched empty flush returns `null` without acquiring the writer or requiring
+permission; an empty flush that already started acquiring waits for the
+acquisition and releases it.
 
 `batch.close()` is idempotent and discards anything unflushed. A close before
 the flush has a ready, pinned writer cancels boot, rotation and acquisition
-waits promptly and releases the writer; once a flush has a pinned writer, that
-flush wins the race and `close()` only waits for its settlement (without
-rethrowing its error). `db.close()` and interrupts can still abort it.
+waits promptly and releases the writer. A queued acquisition's caller is freed
+immediately, but its raw place in the queue stays until the current holder
+releases it, so a later batch cannot jump ahead of the live FIFO order. Once a
+flush has a pinned writer, that flush wins the race and `close()` only waits for
+its settlement (without rethrowing its error). `db.close()` and interrupts can
+still settle it as below.
 
 Once a flushing batch's blocks are physically on disk it records the commit and
-releases the writer, before the `update` hook runs. A batch holds at most the
-reader batch limit (1024 normally, 32 for an unadded optimistic writer);
-appending past it rejects without buffering, and a limit that shrinks during
-preparation rejects before enqueue.
+releases the writer, before the `update` hook runs. Persistence is not a success
+shortcut though: a flush that is still pending when `db.close()` or an interrupt
+settles it rejects promptly, even if its blocks already reached the core, and an
+automatic close after a hook or storage failure rejects it with that original
+error. The blocks themselves are retained on disk, not rolled back. Settlement
+happens even while the shared drain is still unwinding, and does not cancel that
+drain or its commit. A batch holds at most the reader batch limit (1024 normally,
+32 for an unadded optimistic writer); appending past it rejects without
+buffering, and a limit that shrinks during preparation rejects before enqueue.
 
 #### Append hooks
 
@@ -240,9 +250,11 @@ update (view, changes) {
 }
 ```
 
-`db.flush()` is unrelated: it only waits for the boot/online guard, so awaiting
-it from a hook is safe. `db.append()` and batch `flush()` calls that need this
-drain are not. Buffering an uncontended `batch.append()` is the supported case;
+`db.flush()` is unrelated to a batch flush: it only waits for the boot/online
+guard. On a fresh instance that guard can include the initial online drain, so
+do not await it from a hook that the same drain is running; afterwards it is
+safe. `db.append()` and batch `flush()` calls that need this drain are not.
+Buffering an uncontended `batch.append()` is the supported case;
 do not call `flush()` on that batch from inside the same hook, even when no
 other appender is queued, because it waits for this drain too. A batch
 `flush()` called after the hook returns is fine. Fast-forward hooks may run
@@ -258,7 +270,9 @@ Wait until the current apply cycle has finished.
 
 #### `await db.flush()`
 
-Wait until all known writers have been fully indexed.
+Wait until the boot/online guard has opened. On a fresh instance that can
+include the initial online drain and its hooks; it does not wait for a later
+drain or for a batch flush.
 
 #### `stream = db.replicate(isInitiator)`
 

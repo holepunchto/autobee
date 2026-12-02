@@ -1,7 +1,7 @@
 const test = require('brittle')
 const b4a = require('b4a')
 const encoding = require('../lib/encoding.js')
-const { create, replicate, replicateAndSync, sync, encode, decode } = require('./helpers')
+const { create, replicate, replicateAndSync, sync, encode, decode, waitFor } = require('./helpers')
 
 test('optimistic - basic flow', async function (t) {
   const auto1 = await create(t)
@@ -115,24 +115,36 @@ test('optimistic - a plain follow-up from a consumed writer is refused and never
   t.is(auto2.local.length, length + 1, 'the legacy follow-up is on the writer core')
 
   const done = replicate(auto1, auto2)
-  await auto1.wakeup({ key: auto2.local.key, length: auto2.local.length })
+  try {
+    await auto1.wakeup({ key: auto2.local.key, length: auto2.local.length })
 
-  // sync() cannot converge on a node that never applies - drain a few rounds instead
-  for (let i = 0; i < 10; i++) {
+    // wait while connected until the peer actually has both blocks; sync()
+    // cannot converge on a node that never applies
+    await waitFor(() => {
+      const w = auto1.writers.get(auto2.local.key)
+      return !!w && w.core !== null && w.core.contiguousLength >= auto2.local.length
+    })
+
+    const writer = auto1.writers.get(auto2.local.key)
+    const block = await writer.core.get(1, { wait: false })
+    t.ok(block, 'the peer replicated both blocks')
+    const plain = encoding.decodeOplog(block)
+
+    // one drain may already have started before the block arrived: a second
+    // update starts a fresh one with the block available, so the negative
+    // assertion is made after the reader had a chance to refuse it
+    await auto1.update()
     await auto1.update()
     await auto1.updated()
-    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    const latest = decode((await auto1.bee.get(b4a.from('latest'))).value)
+    t.is(writer.core.length, 2, 'the peer replicated both blocks')
+    t.is(decode(plain.value).msg, 'plain', 'the persisted plain follow-up was seen')
+    t.is(latest.msg, 'optimistic', 'but it was not applied')
+    t.ok((await auto1.system.get(auto2.local.key)).isRemoved, 'the writer stays removed')
+  } finally {
+    await done()
   }
-
-  done()
-
-  const writer = auto1.writers.get(auto2.local.key)
-  const plain = encoding.decodeOplog(await writer.core.get(1))
-  const latest = decode((await auto1.bee.get(b4a.from('latest'))).value)
-  t.is(writer.core.length, 2, 'the peer replicated both blocks')
-  t.is(decode(plain.value).msg, 'plain', 'the persisted plain follow-up was seen')
-  t.is(latest.msg, 'optimistic', 'but it was not applied')
-  t.ok((await auto1.system.get(auto2.local.key)).isRemoved, 'the writer stays removed')
 })
 
 test('optimistic - replication does not resurrect a rejected optimistic value', async function (t) {

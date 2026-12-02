@@ -149,6 +149,7 @@ module.exports = class Autobee extends ReadyResource {
     this._appendLock = new ScopeLock()
     this._appendBatch = null
     this._appendAborted = false
+    this._appendError = null
     this._appendWaits = new Set()
     this._appendChanged = new Signal()
 
@@ -172,6 +173,9 @@ module.exports = class Autobee extends ReadyResource {
 
     this.interrupted = null
     this._interrupting = false
+    // the first fatal failure, so an automatic close can carry the real cause
+    // to anything already pending instead of a later, less specific one
+    this._fatalError = null
     this._onErrorBound = this._onError.bind(this)
     this._warn = emitWarning.bind(this)
     this._onGroupUpdateBound = this._onGroupUpdate.bind(this)
@@ -256,6 +260,18 @@ module.exports = class Autobee extends ReadyResource {
   // state boot unless one is pending and defers it to the background if so -
   // anything needing the booted system must wait on the boot guard
   async _open() {
+    try {
+      await this._openUnsafe()
+    } catch (err) {
+      // ready-resource closes on a failed open, latching the real cause first
+      // keeps that automatic close from masking a failure after the guards
+      // opened (e.g. a late _updateAcking failure)
+      this._latchError(err)
+      throw err
+    }
+  }
+
+  async _openUnsafe() {
     this._prebooting = this._preBoot()
 
     let result = null
@@ -280,6 +296,7 @@ module.exports = class Autobee extends ReadyResource {
       this.writers = new ActiveWriters(this)
     } catch (err) {
       // unblock the guard awaiters (bee preloads, bumps, wakeups, flushes)
+      this._latchError(err)
       this._bootGuard.destroy(err)
       this._bootOnlineGuard.destroy(err)
       throw err
@@ -548,6 +565,7 @@ module.exports = class Autobee extends ReadyResource {
     try {
       await this._bootUnsafe()
     } catch (err) {
+      this._latchError(err)
       this._bootGuard.destroy(err)
       throw err
     }
@@ -634,6 +652,7 @@ module.exports = class Autobee extends ReadyResource {
 
       await this._bump(true)
     } catch (err) {
+      this._latchError(err)
       this._bootOnlineGuard.destroy(err)
       return
     }
@@ -682,6 +701,12 @@ module.exports = class Autobee extends ReadyResource {
     return this._lastError
   }
 
+  // the first fatal failure wins: it is what an automatic close reports to
+  // operations that were already pending
+  _latchError(err) {
+    if (this._fatalError === null) this._fatalError = err
+  }
+
   _onError(err) {
     if (this.closing) return
 
@@ -693,6 +718,7 @@ module.exports = class Autobee extends ReadyResource {
       return
     }
 
+    this._latchError(err)
     this.close().catch(safetyCatch)
 
     // if no one is listening we should crash! we cannot rely on the EE here
@@ -1291,16 +1317,56 @@ module.exports = class Autobee extends ReadyResource {
     }
   }
 
-  async _collectApprovals() {
+  // a fast-forward landing asks for a fresh scan
+  _requestApprovalCheck() {
+    this._approvalCheck = true
+  }
+
+  // take the scan hints synchronously, before any read: a change raised while
+  // the scan runs stays set for the next round instead of being consumed behind
+  // it. A preparation that never persists gives back exactly what it took.
+  _takeApprovalHints() {
+    const hints = { changed: this.system.promotions.changed, check: this._approvalCheck }
+    this.system.promotions.changed = false
+    this._approvalCheck = false
+    return hints
+  }
+
+  _rearmApprovalHints(hints) {
+    if (hints === null) return
+    if (hints.changed) this.system.promotions.changed = true
+    if (hints.check) this._approvalCheck = true
+  }
+
+  // called from the batch only after its carrier blocks are on disk and before
+  // the writer lease is handed off: an approval is sent once it is a wire fact
+  _approvalsPersisted(approvals) {
+    if (approvals === null) return
+
+    for (const a of approvals) {
+      const hex = b4a.toString(a.key, 'hex')
+      if ((this._approvedPending.get(hex) || 0) < a.weight) {
+        this._approvedPending.set(hex, a.weight)
+      }
+    }
+  }
+
+  // onTake is called with the consumed hints before the scan reads anything,
+  // so the caller can give them back if its wait is cancelled
+  async _collectApprovals(onTake) {
     if (!this.system.promotions.changed && !this._approvalCheck) return null
     if (!this.writers.writable) return null
 
+    const hints = this._takeApprovalHints()
+    if (onTake) onTake(hints)
+
     const standing = await this._standing()
-    if (standing <= 0) return null
+    if (standing <= 0) {
+      this._rearmApprovalHints(hints)
+      return null
+    }
 
-    this.system.promotions.changed = false
-    this._approvalCheck = false
-
+    // nothing this standing can serve is the quiet state: leave it consumed
     if (!this._pendingWork(standing)) return null
 
     const approvals = []
@@ -1317,16 +1383,14 @@ module.exports = class Autobee extends ReadyResource {
       await Promise.all(approving)
     } catch (err) {
       if (this._interrupting) return null
+      this._rearmApprovalHints(hints)
       throw err
     }
 
     if (!approvals.length) return null
 
-    for (const a of approvals) {
-      this._approvedPending.set(b4a.toString(a.key, 'hex'), a.weight)
-    }
-
-    return approvals
+    // not recorded here: a batch that rejects or is discarded never sent them
+    return { approvals }
 
     async function fetchApproval(key, weight, approvals) {
       const hex = b4a.toString(key, 'hex')
@@ -1713,7 +1777,7 @@ module.exports = class Autobee extends ReadyResource {
     if (this._remapper !== null && this._remapper.finished) this._remapper = null
     if (!this.remapped && this._remapper === null) this._startRemap()
 
-    this._approvalCheck = true
+    this._requestApprovalCheck()
 
     // process any wakeup while fast-forward itself was in flight
     await this._applyWakeupHints()
