@@ -692,9 +692,6 @@ test('cancelling a fast-forward cancels the warmup reads', async function (t) {
   t.absent(result, 'the cancelled fast-forward produced no result')
 })
 
-// a corestore that holds the system and view whole, and either all of the
-// oplog or all of it but one block, connected to auto2 - what it leaves out is
-// history auto2 can never replay
 async function sparseMirror(t, auto1, auto2, { oplogSkip = -1, viewStart = 1 } = {}) {
   const dir = await t.tmp()
   const mirror = new Corestore(dir + '/mirror', { manifestVersion: 2 })
@@ -713,7 +710,6 @@ async function sparseMirror(t, auto1, auto2, { oplogSkip = -1, viewStart = 1 } =
   s1.pipe(s2).pipe(s1)
 
   try {
-    // one whole range by default, at most two around the skipped block
     const ranges =
       oplogSkip === -1
         ? [{ start: 0, end: auto1.local.length }]
@@ -753,17 +749,13 @@ test('a move that rewinds membership releases an oversized optimistic batch', as
   const a = await create(t)
   await a.append(encode({ seed: true }))
 
-  // B is added and removed before it ever writes: the removed record still
-  // lets it queue a full-size optimistic batch
   const b = await create(t, a.key)
   await a.append(encode({ addWriter: b.local.id }))
   await a.append(encode({ removeWriter: b.local.id }))
 
-  // the system and view land whole, but the oplog is served around the add, so
-  // moving to the seed cannot replay membership
+  // omit the writer-add block: its grant cannot replay after the rewind
   t.teardown(await sparseMirror(t, a, b, { oplogSkip: 1, viewStart: 0 }))
 
-  // land on the latest head first, to learn B's removed record
   await within(moveTo(b, { key: a.local.key, length: a.local.length }))
   t.is(b.local.length, 0, 'B has not written')
 
@@ -774,6 +766,7 @@ test('a move that rewinds membership releases an oversized optimistic batch', as
   const landing = Promise.withResolvers()
   const gate = Promise.withResolvers()
   const applyFastForward = b._applyFastForward
+  // the move is held past the writer's grant: it lowers the optimistic limit
   b._applyFastForward = async function (ff) {
     landing.resolve()
     await gate.promise
@@ -789,17 +782,12 @@ test('a move that rewinds membership releases an oversized optimistic batch', as
     const firstFlush = first.flush()
     await waitFor(() => writer.queue.length === 33)
 
-    // the successor waits on the first flush's lease; keep a rejection settled
-    // while it is unobserved, the awaited assertion below still sees it
     const appended = next.append(encode({ value: 'successor' }))
     appended.catch(() => {})
 
     gate.resolve()
     await within(moved)
 
-    // the move rewound membership, so the run no longer fits the optimistic
-    // limit: it must fail instead of holding the writer for a round that cannot
-    // admit it
     await t.exception(within(firstFlush), /Batch flush failed/, 'the refused run fails its flush')
     t.is(await within(appended), 1, 'the successor appends at position 1')
   } finally {
@@ -810,8 +798,6 @@ test('a move that rewinds membership releases an oversized optimistic batch', as
   t.is(await within(next.flush()), 1, 'the successor flushed behind the released lease')
   t.is(b.local.length, 1, 'the refused run persisted nothing')
 
-  // read without waiting: on a broken implementation the block is missing, and
-  // a waiting read would hang the regression instead of failing it
   const block = await b.local.get(0, { wait: false })
   t.alike(
     block && decode(encoding.decodeOplog(block).value),

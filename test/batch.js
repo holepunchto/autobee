@@ -714,7 +714,7 @@ test('batch - a local write failure rejects the flush and persists nothing', asy
 })
 
 test('batch - a rejected batch is not resurrected by a later clock catch-up', async function (t) {
-  // close enough to the forward gate that a stamped run can cross it
+  // close enough to the forward gate that the cutoff crosses mid-run
   const skew = 2 * 60 * 60 * 1000 - 10_000
 
   const auto = await create(t, { now: () => Date.now() + skew })
@@ -726,10 +726,7 @@ test('batch - a rejected batch is not resurrected by a later clock catch-up', as
   await batch.append(encode({ value: 'blocked' }))
   await batch.append(encode({ value: 'blocked too' }))
 
-  // the second queued node is read once as if it were stamped past the forward
-  // gate: its first node passes and the next one is refused mid-run. Only the
-  // read is forward, so the queued nodes stay admissible on a later pass and
-  // the retry below runs under the real clock
+  // skew only the second node read: a Date.now override trips Bare's timers
   writer._getQueuedNode = function (seq, ...args) {
     const node = getQueuedNode.call(this, seq, ...args)
     if (!node || ++checked !== 2) return node
@@ -745,8 +742,6 @@ test('batch - a rejected batch is not resurrected by a later clock catch-up', as
   }
   t.is(auto.local.length, 0, 'the forward gate persisted nothing')
 
-  // a later pass under the real clock accepts the queued nodes. The rejected
-  // run must be gone, so only the retry is on disk.
   await auto.append(encode({ value: 'blocked' }))
 
   t.is(auto.local.length, 1, 'only the retry persisted')
