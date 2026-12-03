@@ -2280,6 +2280,49 @@ test('untrusted-writers - an undo coalesces a retry into a fresh seat', async fu
   t.absent(writers._directRetry, 'the deferred coordinate was consumed by the seat')
 })
 
+// a restored seat takes its place from a fresh candidate at the bound and
+// leaves it the one deferred retry
+test('untrusted-writers - a restored seat offers its displaced candidate one retry', async function (t) {
+  const { mirror, undoHead } = await undoRig(t)
+  const writers = mirror.writers
+  const [nominatedKey, keptKey, displacedKey] = [0, 1, 2].map(() => crypto.keyPair().publicKey)
+
+  // a direct seat admitted from the old view is carried across the pause
+  const nominated = writers.refFastForward(nominatedKey)
+  writers.hintedFastForwards.add(nominated)
+  nominated.announceDirect(2)
+
+  // pinned trust survives the pause: these two fresh seats fill the bound first
+  mirror.trusted.pin(keptKey)
+  mirror.trusted.pin(displacedKey)
+
+  const undo = mirror.system.undo
+  mirror.system.undo = async function (head) {
+    const view = await undo.call(mirror.system, head)
+    await writers._hintFastForward(keptKey, 2)
+    await writers._hintFastForward(displacedKey, 2)
+    return view
+  }
+  t.teardown(() => (mirror.system.undo = undo))
+
+  writers.directRetryTimeout = 60_000
+  await undoOnce(mirror, undoHead)
+
+  await waitFor(() => writers._directFastForward(nominatedKey) && writers._directRetry !== null)
+  t.ok(b4a.equals(writers._directRetry.key, displacedKey), 'the displaced seat got its one retry')
+
+  t.ok(writers._directFastForward(keptKey), 'the first fresh seat kept its place')
+  t.absent(writers._directFastForward(displacedKey), 'the displaced fresh seat was released')
+  t.is(writers.hintedFastForwards.size, 2, 'the restored seat filled the bound')
+
+  writers._retryDirect(writers._directRetry)
+  await waitFor(() => writers._directFastForward(displacedKey) !== null)
+
+  t.is(writers.hintedFastForwards.size, 2, 'the retry held the active limit')
+  t.absent(writers._directRetry, 'the retry did not mint another deferred retry')
+  t.ok(writers._directFastForward(nominatedKey) === null, 'the retry displaced the restored seat')
+})
+
 // a hanging nomination check holds neither the other seats nor the close: the
 // retry is back at once, denied keys take nothing, and an answer from the
 // closed instance reacquires nothing
