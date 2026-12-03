@@ -1148,6 +1148,48 @@ test('every candidate runs, the best two hanging do not hold a third up', async 
   auto.writers.fastForward = null
 })
 
+// reconciliation compares the run's own flushes, not the reset head's
+test('fast-forward - a reset head still cancels the run it started', async function (t) {
+  const { ActiveWriters } = require('../lib/writers.js')
+
+  let cancelled = false
+  let kept = false
+
+  const writers = {
+    auto: { system: { flushes: 10 } },
+    fastForwards: new Map([
+      [
+        'behind',
+        {
+          head: null,
+          inflated: null,
+          inflating: { flushes: 4 },
+          cancel() {
+            cancelled = true
+          }
+        }
+      ],
+      [
+        'ahead',
+        {
+          head: null,
+          inflated: null,
+          inflating: { flushes: 20 },
+          cancel() {
+            kept = true
+          }
+        }
+      ]
+    ]),
+    reset() {},
+    updateLocalState: () => Promise.resolve()
+  }
+
+  await t.execution(ActiveWriters.prototype.moved.call(writers))
+  t.ok(cancelled, 'the run behind the restored view was cancelled')
+  t.absent(kept, 'the run ahead of it kept going')
+})
+
 async function appliedFrom(auto, writer) {
   const prefix = b4a.toString(writer.local.key, 'hex') + '.'
   const lengths = new Set()
@@ -1159,3 +1201,44 @@ async function appliedFrom(auto, writer) {
   }
   return lengths
 }
+
+test('fast-forward - an undo floor keeps only heads that were ahead', function (t) {
+  const { ActiveWriters } = require('../lib/writers.js')
+  const { MAPPED_AUTOBEE_VERSION } = require('../lib/constants.js')
+
+  const system = { flushes: 5, version: MAPPED_AUTOBEE_VERSION, isGenesis: () => false }
+  const auto = { system, remapped: false, committing: false, _undoFloor: null }
+
+  const writers = Object.create(ActiveWriters.prototype)
+  writers.auto = auto
+  writers.fastForwards = new Map()
+  writers.moving = null
+
+  const candidate = (id, flushes) => {
+    const ff = { id, inflated: { flushes, version: MAPPED_AUTOBEE_VERSION } }
+    writers.fastForwards.set(id, ff)
+    return ff
+  }
+
+  const equal = candidate('equal', system.flushes + 4)
+  auto._undoFloor = equal.inflated.flushes
+
+  t.absent(writers._isLandable(equal.inflated), 'not ahead of the pre-undo count')
+
+  const ahead = candidate('ahead', equal.inflated.flushes + 1)
+  t.is(writers.nextFastForward(), ahead, 'a genuinely newer head still lands')
+
+  writers.fastForwards.delete('ahead')
+  t.absent(writers.nextFastForward(), 'the equal head is not landed on after the undo')
+
+  writers.moving = { inflated: equal.inflated }
+  t.is(writers.nextFastForward(), writers.moving, 'an explicit move is unaffected')
+})
+
+test('fast-forward - the undo floor ends with the apply round', async function (t) {
+  const auto = await create(t)
+
+  auto._undoFloor = auto.system.flushes
+  await auto._bumpPendingWriters()
+  t.is(auto._undoFloor, null, 'no floor leaked out of the round')
+})
