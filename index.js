@@ -1789,6 +1789,11 @@ module.exports = class Autobee extends ReadyResource {
     this.trusted.resume()
     await this.writers.moved()
 
+    // the restored view may decide the bounded nominations again: an apply
+    // never waits for the user's trust hook, the writers release or reacquire
+    // them in the background
+    this.writers.reauthorizeDirect()
+
     // an invalidated direct head fell back to the last ordinary one: let it
     // inflate again now that the restored view decides
     this.writers.rankFastForwards()

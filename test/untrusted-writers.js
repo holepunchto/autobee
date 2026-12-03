@@ -2077,6 +2077,10 @@ test('untrusted-writers - a real undo restores the verified ordinary head', asyn
   const pinned = mirror.writers.refFastForward(pinnedKey)
   mirror.writers.hintedFastForwards.add(pinned)
 
+  // the restored view no longer trusts the old direct key: its fresh answer
+  // lets the nomination go instead of re-admitting the old-view seat
+  mirror.trusted.hooks.isTrusted = (candidate) => !b4a.equals(candidate, key)
+
   const sort = topo.sort
   t.teardown(() => {
     topo.sort = sort
@@ -2140,6 +2144,258 @@ test('untrusted-writers - an empty restored view moves once and resumes', async 
   t.is(mirror._workingBee.head().length, 0, 'the working view is empty')
   t.is(mirror.trusted.paused, false, 'trust resumed after the move')
   t.is(updates, 1, 'the empty root moved once')
+})
+
+// an undo re-decides the bounded nominations against the restored view: the
+// seats reopen only the signed tip, a fresh same-key announcement coalesces
+// with the carried hint and deadline, and the retry is back before any answer
+test('untrusted-writers - an undo restores nominations from the signed tip', async function (t) {
+  const { target, mirror, undoHead } = await undoRig(t)
+  const writers = mirror.writers
+  const gatedKey = crypto.keyPair().publicKey
+  const retryKey = crypto.keyPair().publicKey
+  const gatedDeadline = Date.now() + 40_000
+  const retryDeadline = Date.now() + 30_000
+  const value = 42
+
+  await target.append(encode({ target: value }))
+  const signed = target.local.length
+
+  const seat = writers.refFastForward(target.local.key)
+  writers.hintedFastForwards.add(seat)
+  seat.announceDirect(signed)
+  await waitFor(() => seat.directWatcher !== null && seat.directWatcher.core !== null)
+
+  const gated = writers.refFastForward(gatedKey)
+  writers.hintedFastForwards.add(gated)
+  gated.announceDirect(2)
+  await waitFor(() => gated.directWatcher !== null)
+  gated.directWatcher.graced = true
+  gated.directWatcher.deadline = gatedDeadline
+  gated.directWatcher.retried = true
+  gated.directWatcher.hint = 6
+  gated.directWatcher.openingHint = 6
+
+  writers.directRetryTimeout = 60_000
+  writers._deferDirectAt(retryKey, 4, { deadline: retryDeadline })
+  const retryDue = writers._directRetry.due
+  let pauseTimer = null
+
+  // a pinned wakeup can still enqueue a same-key retry while the view pauses
+  const undo = mirror.system.undo
+  mirror.system.undo = async function (head) {
+    const view = await undo.call(mirror.system, head)
+    writers.directRetryTimeout = 90_000
+    writers._deferDirectAt(retryKey, 9, { deadline: retryDeadline - 2000 })
+    pauseTimer = writers._directRetry.timer
+    writers.directRetryTimeout = 60_000
+    return view
+  }
+  t.teardown(() => {
+    mirror.system.undo = undo
+  })
+
+  let release = null
+  let checks = 0
+  mirror.trusted.hooks.isTrusted = (candidate) => {
+    if (!b4a.equals(candidate, gatedKey)) return true
+    if (checks++ === 0) return new Promise((resolve) => (release = resolve))
+    return true
+  }
+
+  await undoOnce(mirror, undoHead)
+  await waitFor(() => release !== null, { timeout: 5000 })
+
+  // the one retry is back before any seat answer and coalesces normally
+  t.ok(writers._directRetry, 'the deferred retry was re-armed before the seats settled')
+  t.is(writers._directRetry.length, 9, 'a same-key retry from the pause kept the higher length')
+  t.is(writers._directRetry.deadline, retryDeadline - 2000, 'the earliest deadline wins')
+  t.is(writers._directRetry.due, retryDue, 'the original absolute due survived the pause')
+  t.not(writers._directRetry.timer, pauseTimer, 'the earlier due re-armed the timer')
+
+  // a fresh announcement overtakes the pending seat check, and the carried
+  // hint and budget merge with it instead of replacing it
+  const fresh = writers._hintFastForward(gatedKey, 5)
+  release(true)
+  await fresh
+  await waitFor(() => {
+    const again = writers._directFastForward(gatedKey)
+    return again !== null && again.directWatcher.graced
+  })
+
+  const again = writers._directFastForward(gatedKey)
+  t.is(again.directWatcher.hint, 6, 'the carried unmet hint was not dropped')
+  t.ok(again.directWatcher.grace !== null, 'only the time left was armed')
+  t.is(again.directWatcher.deadline, gatedDeadline, 'the carried deadline survived')
+  t.is(again.directWatcher.retried, true, 'the spent retry budget stayed spent')
+  t.is(writers.hintedFastForwards.size, 2, 'the direct bound held')
+
+  // the other restored seat reads the signed head it was nominated for
+  const stop = replicate(target, mirror)
+  t.teardown(stop)
+  await t.execution(
+    waitFor(
+      () => {
+        const restored = writers._directFastForward(target.local.key)
+        if (restored === null || restored.head === null) return false
+        const block = restored.head.op.value
+        return restored.head.length === signed && decode(block).target === value
+      },
+      { timeout: 10_000 }
+    ),
+    'the restored nomination read the signed tip'
+  )
+})
+
+// a pinned wakeup can admit a fresh seat during the pause: the restored
+// coordinate coalesces into it without losing the larger hint or deadline
+test('untrusted-writers - an undo coalesces a retry into a fresh seat', async function (t) {
+  const { mirror, undoHead } = await undoRig(t)
+  const writers = mirror.writers
+  const key = crypto.keyPair().publicKey
+  const deadline = Date.now() + 30_000
+
+  mirror.trusted.pin(key)
+  writers.directRetryTimeout = 60_000
+  writers._deferDirectAt(key, 9, { deadline })
+
+  const undo = mirror.system.undo
+  mirror.system.undo = async function (head) {
+    const view = await undo.call(mirror.system, head)
+    // pinned trust is not paused: this wakeup admits a fresh same-key seat
+    await writers._hintFastForward(key, 5)
+    return view
+  }
+  t.teardown(() => {
+    mirror.system.undo = undo
+  })
+
+  await undoOnce(mirror, undoHead)
+
+  const ff = writers._directFastForward(key)
+  t.ok(ff && ff.directWatcher !== null, 'the fresh seat survived the pause')
+  t.is(ff.directWatcher.hint, 9, 'the larger deferred hint was not dropped')
+  t.is(ff.directWatcher.deadline, deadline, 'the deferred deadline was carried')
+  t.is(ff.directWatcher.retried, false, 'the coalesced coordinate did not spend the budget')
+  t.absent(writers._directRetry, 'the deferred coordinate was consumed by the seat')
+})
+
+// a hanging nomination check holds neither the other seats nor the close: the
+// retry is back at once, denied keys take nothing, and an answer from the
+// closed instance reacquires nothing
+test('untrusted-writers - a hanging nomination holds neither the retry nor close', async function (t) {
+  const { mirror, undoHead } = await undoRig(t)
+  const writers = mirror.writers
+  const hangingKey = crypto.keyPair().publicKey
+  const deniedKey = crypto.keyPair().publicKey
+  const retryKey = crypto.keyPair().publicKey
+  const checked = []
+  let release = null
+  let checks = 0
+
+  const hanging = writers.refFastForward(hangingKey)
+  writers.hintedFastForwards.add(hanging)
+  hanging.announceDirect(2)
+
+  const denied = writers.refFastForward(deniedKey)
+  writers.hintedFastForwards.add(denied)
+  denied.announceDirect(2)
+
+  writers._deferDirectAt(retryKey, 4, { deadline: Date.now() + 30_000 })
+
+  mirror.trusted.hooks.isTrusted = (candidate) => {
+    if (b4a.equals(candidate, hangingKey)) {
+      checks++
+      return new Promise((resolve) => (release = resolve))
+    }
+
+    checked.push(b4a.toHex(candidate))
+    return !b4a.equals(candidate, deniedKey) && !b4a.equals(candidate, retryKey)
+  }
+
+  await undoOnce(mirror, undoHead)
+  await waitFor(() => release !== null, { timeout: 5000 })
+  t.ok(writers._directRetry, 'the retry was re-armed before any seat answer')
+
+  // trigger the restored entry itself instead of replacing it, then wait for
+  // its trust answer and the retry slot's finally cleanup to settle
+  const retry = writers._directRetry
+  writers._retryDirect(retry)
+
+  await waitFor(
+    () =>
+      writers._directRetry === null &&
+      checked.includes(b4a.toHex(deniedKey)) &&
+      checked.includes(b4a.toHex(retryKey)),
+    { timeout: 5000 }
+  )
+  t.is(retry.timer, null, 'the running retry kept no timer')
+
+  t.absent(writers._directFastForward(deniedKey), 'the denied seat was let go')
+  t.absent(writers._directFastForward(retryKey), 'the denied retry took no seat')
+  t.absent(writers._directRetry, 'the denied retry spent its slot')
+  t.is(writers.hintedFastForwards.size, 0, 'the hanging seat held nothing back')
+
+  await mirror.close()
+  release(true)
+  await new Promise((resolve) => setImmediate(resolve))
+
+  t.absent(writers._directFastForward(hangingKey), 'the closed instance reacquired nothing')
+  t.absent(writers._undoNominations, 'the closed instance kept no nomination')
+  t.is(checks, 1, 'only the outstanding restored check ran')
+})
+
+// a second undo overlapping the first carries its unresolved seats into the
+// restored decision: the carried descriptors take the bound first, so fresh
+// live seats never grow it and every unresolved key is answered once
+test('untrusted-writers - a second undo keeps unresolved seats within the bound', async function (t) {
+  const { mirror, undoHead } = await undoRig(t)
+  const writers = mirror.writers
+  const keys = [0, 1, 2, 3].map(() => crypto.keyPair().publicKey)
+  const gates = []
+
+  mirror.trusted.hooks.isTrusted = (candidate) => {
+    if (!keys.slice(0, 2).some((key) => b4a.equals(key, candidate))) return true
+    return new Promise((resolve) => gates.push(resolve))
+  }
+
+  for (const key of keys.slice(0, 2)) {
+    const ff = writers.refFastForward(key)
+    writers.hintedFastForwards.add(ff)
+    ff.announceDirect(2)
+  }
+
+  await undoOnce(mirror, undoHead)
+  await waitFor(() => gates.length === 2, { timeout: 5000 })
+  t.is(writers.hintedFastForwards.size, 0, 'both seats wait for their restored answer')
+
+  // fresh live seats fill the bound while the first undo stays unanswered
+  for (const key of keys.slice(2)) {
+    const ff = writers.refFastForward(key)
+    writers.hintedFastForwards.add(ff)
+    ff.announceDirect(1)
+  }
+  t.is(writers.hintedFastForwards.size, 2, 'fresh seats took the live bound')
+
+  await undoOnce(mirror, undoHead)
+  await waitFor(() => gates.length === 4, { timeout: 5000 })
+
+  // the first round's answers are stale and reacquire nothing
+  for (const gate of gates.slice(0, 2)) gate(true)
+  await new Promise((resolve) => setImmediate(resolve))
+  t.is(writers.hintedFastForwards.size, 0, 'the stale round admitted nothing')
+
+  // the second round resolves the carried seats, still within the bound
+  for (const gate of gates.slice(2)) gate(true)
+  await waitFor(
+    () =>
+      writers._directFastForward(keys[0]) !== null && writers._directFastForward(keys[1]) !== null,
+    { timeout: 5000 }
+  )
+
+  t.is(writers.hintedFastForwards.size, 2, 'the carried seats kept the bound')
+  t.absent(writers._directFastForward(keys[2]), 'a fresh live seat did not replace the carried one')
+  t.absent(writers._directFastForward(keys[3]), 'the bound admitted no extra seat')
 })
 
 // an unready second direct candidate is displaced by third-key pressure: it
@@ -2404,6 +2660,7 @@ test('untrusted-writers - a smaller early admission keeps a higher deferred leng
   t.ok(ff && writers.hintedFastForwards.has(ff), 'the smaller announcement admitted the key')
   if (ff !== undefined && ff !== null) {
     t.is(ff.directWatcher.hint, 10, 'the higher deferred length was not dropped')
+    t.is(ff.directWatcher.retried, false, 'a plain admission did not spend the retry budget')
   }
   t.absent(writers._directRetry, 'the deferred token was consumed')
 })
@@ -2869,6 +3126,21 @@ async function undoRig(t) {
   await mirror.append(encode({ mirror: 2 }))
 
   return { target, mirror, undoHead }
+}
+
+// run one real undo round through the pause, move and finish boundary
+async function undoOnce(mirror, undoHead) {
+  const topo = require('../lib/topo.js')
+  const sort = topo.sort
+  topo.sort = () => ({ undo: undoHead, view: null, tip: [] })
+
+  try {
+    await mirror._processBatch([
+      { key: mirror.local.key, length: mirror.local.length, hash: null, links: [] }
+    ])
+  } finally {
+    topo.sort = sort
+  }
 }
 
 function holdLanding(t, auto) {
