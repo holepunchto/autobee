@@ -1148,8 +1148,7 @@ test('every candidate runs, the best two hanging do not hold a third up', async 
   auto.writers.fastForward = null
 })
 
-// an undo can reset the head an inflation was derived from while the cancelled
-// run is still settling: reconciliation has to compare the run's own flushes
+// reconciliation compares the run's own flushes, not the reset head's
 test('fast-forward - a reset head still cancels the run it started', async function (t) {
   const { ActiveWriters } = require('../lib/writers.js')
 
@@ -1203,8 +1202,6 @@ async function appliedFrom(auto, writer) {
   return lengths
 }
 
-// an undo rewinds the system, so a head that was only equal before the rewind
-// must not become landable: only one genuinely ahead of it still is
 test('fast-forward - an undo floor keeps only heads that were ahead', function (t) {
   const { ActiveWriters } = require('../lib/writers.js')
   const { MAPPED_AUTOBEE_VERSION } = require('../lib/constants.js')
@@ -1238,7 +1235,6 @@ test('fast-forward - an undo floor keeps only heads that were ahead', function (
   t.is(writers.nextFastForward(), writers.moving, 'an explicit move is unaffected')
 })
 
-// the floor belongs to the apply round that can undo, not to the instance
 test('fast-forward - the undo floor ends with the apply round', async function (t) {
   const auto = await create(t)
 

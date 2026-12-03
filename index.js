@@ -136,8 +136,7 @@ module.exports = class Autobee extends ReadyResource {
 
     this._draining = null
 
-    // an apply round can undo work: its implicit landings are ranked against
-    // the flush count the system had before the undo, null outside the round
+    // the pre-undo flush floor this apply round ranks implicit landings against
     this._undoFloor = null
 
     this.legacyViews = handlers.legacyViews || []
@@ -243,7 +242,7 @@ module.exports = class Autobee extends ReadyResource {
     const epoch = this.trusted.epoch
     const trusted = await this.trusted.isTrusted(this.local.key, this._workingView.view)
 
-    // a lookup from before an undo does not decide the local writer now
+    // a lookup from before an undo does not decide the local writer
     if (epoch !== this.trusted.epoch && !this.trusted.isPinned(this.local.key)) return false
     return trusted
   }
@@ -991,8 +990,6 @@ module.exports = class Autobee extends ReadyResource {
       const info = await this.system.get(key)
       // if we've seen this already, ignore - unless we may still land on it
       if (info && info.length >= length && !(await this._isLandingHead(key))) {
-        // a stale coordinate can still name a trusted author whose signed
-        // head moved on: at the cap that is a nomination, never a Writer
         if (length > 0) this.writers.nominate(key, length)
         return
       }
@@ -1366,8 +1363,6 @@ module.exports = class Autobee extends ReadyResource {
   }
 
   async _bumpPendingWriters(opts) {
-    // an undo in the round rewinds the system, so the round ranks its implicit
-    // landings against the count it started with, not just the rewound one
     this._undoFloor = 0
 
     try {
@@ -1433,18 +1428,14 @@ module.exports = class Autobee extends ReadyResource {
 
     if (t.undo) {
       this.stats.undos++
-      // the rewind is what makes a previously equal or stale head look ahead:
-      // rank this round's implicit landings against the pre-undo flush count
       if (this._undoFloor !== null) {
         this._undoFloor = Math.max(this._undoFloor, this.system.flushes)
       }
-      // no old-view trust answer may be admitted while the undo restores the view
       this.trusted.pause()
       t.view = await this.system.undo(t.undo)
 
-      // the restored view is current now: move before trust can decide again.
-      // the caller repeats this move after we return; the same root is a no-op
-      // for hyperbee2, including an empty one, so only this first move is real.
+      // the restored view is current before trust can decide again; the caller's
+      // repeat of this move is a no-op, including for hyperbee2's empty root
       this._workingBee.move(t.view)
       await this._finishUndo()
     }
@@ -1783,19 +1774,13 @@ module.exports = class Autobee extends ReadyResource {
     this.emit('move-to', to, from)
   }
 
-  // the undo restored the view and moved onto it: trust, the writers and the
-  // candidates may decide against the current view again
   async _finishUndo() {
     this.trusted.resume()
     await this.writers.moved()
 
-    // the restored view may decide the bounded nominations again: an apply
-    // never waits for the user's trust hook, the writers release or reacquire
-    // them in the background
     this.writers.reauthorizeDirect()
 
-    // an invalidated direct head fell back to the last ordinary one: let it
-    // inflate again now that the restored view decides
+    // let a direct head that fell back to the ordinary one inflate again
     this.writers.rankFastForwards()
   }
 

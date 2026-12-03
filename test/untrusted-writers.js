@@ -136,8 +136,6 @@ test('untrusted-writers - a stalled mirror fast-forwards once the admin moves on
   await done()
 })
 
-// a full ordinary table hides a trusted head only from this reader: one wire
-// announcement of its key and length is enough to land it
 test('untrusted-writers - a full table lands a trusted head from one wakeup', async function (t) {
   const admin = await create(t)
   const target = await create(t, admin.key)
@@ -209,8 +207,6 @@ test('untrusted-writers - a full table lands a trusted head from one wakeup', as
   t.pass('the trusted user value is visible')
 })
 
-// the reader has no link to the author: the relay lands the authored head in
-// its full table and its automatic announcement carries the reader to it
 test('untrusted-writers - a relayed authored head lands on both sides at the cap', async function (t) {
   const admin = await create(t)
   const target = await create(t, admin.key)
@@ -351,8 +347,6 @@ test('untrusted-writers - a relayed authored head lands on both sides at the cap
   t.is(reached.length, target.local.length, 'the relay advertised the signed tip')
 })
 
-// a sparse core can learn a newer signed length while the older tip is still
-// being fetched: the pending read is preempted so the newer tip is not masked
 test('untrusted-writers - signed growth preempts a pending direct tip read', async function (t) {
   const key = crypto.keyPair().publicKey
   const { ff, core, writers } = directRig(t, key, { length: 2 })
@@ -384,8 +378,6 @@ test('untrusted-writers - signed growth preempts a pending direct tip read', asy
   t.is(writers.released.length, 0, 'the signed append did not release the seat')
 })
 
-// an append that lands after the read loop's last look but before the reading
-// flag is cleared cannot start a read itself: the settle must pick it up
 test('untrusted-writers - signed growth appended while a tip read settles is not dropped', async function (t) {
   const key = crypto.keyPair().publicKey
   const { ff, core, writers } = directRig(t, key, { length: 2 })
@@ -423,8 +415,6 @@ test('untrusted-writers - signed growth appended while a tip read settles is not
   t.is(writers.released.length, 0, 'the seat was not released')
 })
 
-// the same author can announce again while an older tip is being read: the
-// older completion must not spend the newer signal
 test('untrusted-writers - an older tip read cannot spend a newer announce', async function (t) {
   const key = crypto.keyPair().publicKey
   const { ff, core, writers } = directRig(t, key, { length: 2 })
@@ -451,8 +441,6 @@ test('untrusted-writers - an older tip read cannot spend a newer announce', asyn
   t.is(writers.graces.length, 0, 'the completion did not start a grace')
 })
 
-// an append is the observation of its length: an announce that comes after it
-// is not spent by the read of that already-seen length
 test('untrusted-writers - an announce after a signed append survives its read', async function (t) {
   const key = crypto.keyPair().publicKey
   const { ff, core } = directRig(t, key, { length: 2 })
@@ -481,8 +469,6 @@ test('untrusted-writers - an announce after a signed append survives its read', 
   t.is(watcher.openingHint, 5, 'the append observation did not spend the newer announce')
 })
 
-// signed growth to an intermediate tip is not the announced goal: it must not
-// spend an announce that is still ahead of the verified tip
 test('untrusted-writers - an intermediate signed tip does not spend a higher announce', async function (t) {
   const key = crypto.keyPair().publicKey
   const { ff, core, writers } = directRig(t, key, { length: 1 })
@@ -512,8 +498,6 @@ test('untrusted-writers - an intermediate signed tip does not spend a higher ann
   t.is(writers.graces.length, 0, 'the intermediate tip did not start a grace')
 })
 
-// a grace that starts while an older tip is being read is not cancelled by
-// that already-started read completing
 test('untrusted-writers - an older tip read cannot cancel a newer grace', async function (t) {
   const key = crypto.keyPair().publicKey
   const { ff, core, writers } = directRig(t, key, { length: 2 })
@@ -546,9 +530,6 @@ test('untrusted-writers - an older tip read cannot cancel a newer grace', async 
   t.is(writers.graces[0], watcher, 'the grace ran once for the landing it guarded')
 })
 
-// a hint that arrives while the direct core opens must survive intermediate
-// signed landings: one fixed grace runs from the first landing until the
-// announced tip is fulfilled
 test('untrusted-writers - an opening hint keeps its one grace through signed 2 -> 3 -> 5', async function (t) {
   const key = crypto.keyPair().publicKey
   let release = null
@@ -608,8 +589,6 @@ test('untrusted-writers - an opening hint keeps its one grace through signed 2 -
   t.absent(writers.hintedFastForwards.has(ff), 'the direct seat was released')
 })
 
-// a hint that arrives after the signed baseline was read follows the same
-// intermediate growth without fetching the announced block
 test('untrusted-writers - an announce after opening keeps its grace through signed 2 -> 3 -> 5', async function (t) {
   const key = crypto.keyPair().publicKey
   const { ff, core, writers } = directRig(t, key, {
@@ -659,8 +638,6 @@ test('untrusted-writers - an announce after opening keeps its grace through sign
   t.absent(writers.hintedFastForwards.has(ff), 'the direct seat was released')
 })
 
-// only the largest length matters: a smaller hint after it must not downgrade
-// an opening that is still ahead of the cached signed tip
 test('untrusted-writers - the largest opening hint is the one that counts', async function (t) {
   const key = crypto.keyPair().publicKey
   let release = null
@@ -691,7 +668,6 @@ test('untrusted-writers - the largest opening hint is the one that counts', asyn
   t.ok(watcher.grace !== null, 'the largest hint is ahead of the signed baseline')
 })
 
-// an opening hint the signed tip already fulfils is not unauthenticated work
 test('untrusted-writers - a fulfilled opening hint gets no grace', async function (t) {
   const key = crypto.keyPair().publicKey
   let release = null
@@ -720,8 +696,6 @@ test('untrusted-writers - a fulfilled opening hint gets no grace', async functio
   t.is(watcher.grace, null, 'no timer was started')
 })
 
-// a shared ordinary candidate can land while the direct core is still opening:
-// the opening hint seeds one grace that intermediate signed landings keep
 test('untrusted-writers - a shared landing keeps one hint through signed growth', async function (t) {
   const key = crypto.keyPair().publicKey
   let release = null
@@ -781,8 +755,6 @@ test('untrusted-writers - a shared landing keeps one hint through signed growth'
   t.absent(writers.hintedFastForwards.has(ff), 'the direct seat was released')
 })
 
-// the deadline starts at the first landing an unmet announce outlives, even
-// when signed work beyond that landing was already read
 test('untrusted-writers - a first landing arms the deadline despite signed progress ahead', async function (t) {
   const key = crypto.keyPair().publicKey
   const { ff, core, writers, watcher } = await hintedRig(t, key, { timeout: 200 })
@@ -817,9 +789,6 @@ test('untrusted-writers - a first landing arms the deadline despite signed progr
   t.is(watcher.graced, true, 'only one grace was ever granted')
 })
 
-// a fixed deadline is not renewed by later landings: signed progress that
-// stops below the goal releases the seat, and a stale higher announce cannot
-// strand it
 test('untrusted-writers - one grace expires when signed progress stops below the goal', async function (t) {
   const key = crypto.keyPair().publicKey
   const { ff, core, writers, watcher } = await expiryRig(t, key, { timeout: 300 })
@@ -833,7 +802,6 @@ test('untrusted-writers - one grace expires when signed progress stops below the
 
   t.is(watcher.grace, grace, 'the intermediate landing kept the same deadline')
 
-  // a stale, higher announce cannot renew the deadline or strand the seat
   ff.announceDirect(9)
   t.is(watcher.grace, grace, 'a higher announce did not renew the deadline')
 
@@ -847,9 +815,6 @@ test('untrusted-writers - one grace expires when signed progress stops below the
   t.is(watcher.graced, true, 'only one grace was ever granted')
 })
 
-// the signed tip may reach the announced goal after a grace began without ever
-// producing landable work: the original deadline must still clean the seat up
-// instead of the fulfilled goal cancelling it
 test('untrusted-writers - a fulfilled grace still cleans up settled work', async function (t) {
   const key = crypto.keyPair().publicKey
   const { ff, core, writers, watcher } = await expiryRig(t, key, { timeout: 200 })
@@ -872,8 +837,6 @@ test('untrusted-writers - a fulfilled grace still cleans up settled work', async
   t.is(watcher.graced, true, 'only one grace was ever granted')
 })
 
-// expiry releases a signed tip that was already read but is naturally below the
-// fast-forward gap: there is no landing to wait for
 test('untrusted-writers - expiry releases a read signed tip below the gap', async function (t) {
   const key = crypto.keyPair().publicKey
   const { ff, core, writers, watcher } = await expiryRig(t, key, { timeout: 100 })
@@ -923,7 +886,6 @@ test('untrusted-writers - expiry releases ordinary signed metadata', async funct
   t.absent(ff.directWatcher, 'the expired seat was detached')
 })
 
-// a read of a legitimate newer signed tip is real work until it settles
 test('untrusted-writers - expiry waits for an in-flight signed tip read', async function (t) {
   const key = crypto.keyPair().publicKey
   const { ff, core, writers, watcher } = await expiryRig(t, key, {
@@ -954,8 +916,6 @@ test('untrusted-writers - expiry waits for an in-flight signed tip read', async 
   t.is(watcher.grace, null, 'the expired timer cleared itself')
 })
 
-// a ready inflated head beyond the latest landing can still land after the
-// deadline, and its landing spends the seat without another grace
 test('untrusted-writers - an expired grace keeps only ready landable work', async function (t) {
   const key = crypto.keyPair().publicKey
   const { ff, writers, watcher } = await expiryRig(t, key, { timeout: 100 })
@@ -980,8 +940,6 @@ test('untrusted-writers - an expired grace keeps only ready landable work', asyn
   t.is(watcher.grace, null, 'no second deadline was armed')
 })
 
-// an inflation in flight is preserved until it settles; a failed one leaves no
-// landable work and the expired seat is released then
 test('untrusted-writers - expiry waits for an in-flight inflation', async function (t) {
   const key = crypto.keyPair().publicKey
   const { ff, core, writers, watcher } = await expiryRig(t, key, { timeout: 100 })
@@ -1013,8 +971,6 @@ test('untrusted-writers - expiry waits for an in-flight inflation', async functi
   t.is(watcher.grace, null, 'no second deadline was armed')
 })
 
-// the deadline may pass while the candidate is being landed: its cleanup makes
-// the final decision, not the timer
 test('untrusted-writers - an expired seat waits for its landing cleanup', async function (t) {
   const key = crypto.keyPair().publicKey
   const { ff, writers, watcher } = await expiryRig(t, key, { timeout: 100 })
@@ -1039,8 +995,6 @@ test('untrusted-writers - an expired seat waits for its landing cleanup', async 
   writers.landing = null
 })
 
-// an already-applied coordinate can still name an author whose signed head
-// moved on: at the cap the filtered hint nominates the key, never a Writer
 test('untrusted-writers - a filtered stale hint nominates a newer signed head', async function (t) {
   const admin = await create(t)
   const target = await create(t, admin.key)
@@ -1378,7 +1332,6 @@ test('untrusted-writers - a stalled candidate does not block a second useful one
   t.ok(mirror.writers.fastForwards.has(b4a.toHex(stalled)), 'the stalled one keeps its seat')
   t.ok(mirror.writers.fastForwards.has(b4a.toHex(target.local.key)), 'so does the useful one')
 
-  // a third key at the bound does not displace the landable candidate
   mirror.writers.wakeup(pressure, 1)
   await new Promise((resolve) => setImmediate(resolve))
   t.is(seats().length, 2, 'the bound of two holds')
@@ -1558,8 +1511,6 @@ test('untrusted-writers - a newer same-key hint during a landing is kept', async
   t.absent(mirror.writers.hintedFastForward, 'the consumed direct ref was released')
 })
 
-// a delayed positive wakeup may imply signed metadata that has not arrived yet:
-// the seat gets one bounded grace, then the verified state decides
 test('untrusted-writers - a delayed-metadata grace expires without signed progress', async function (t) {
   const admin = await create(t)
   const target = await create(t, admin.key)
@@ -1622,8 +1573,6 @@ test('untrusted-writers - a delayed-metadata grace expires without signed progre
   t.is(mirror.stats.fastForwards, 1, 'no second landing without signed progress')
 })
 
-// a trusted wakeup only says which key to inspect: the target is the signed
-// tip, so an empty core can still land once its peers bring the metadata
 test('untrusted-writers - a cold wakeup discovers the signed tip when peers arrive later', async function (t) {
   const admin = await create(t)
   const target = await create(t, admin.key)
@@ -1682,9 +1631,6 @@ test('untrusted-writers - a cold wakeup discovers the signed tip when peers arri
   t.absent(mirror.writers.hintedFastForward, 'the direct candidate was released')
 })
 
-// a stored ordinary candidate may outlive the Writer that first noticed it; a
-// direct wakeup reuses it, but must still stay Writer-free and leave the
-// ordinary owner with its own reference and core
 test('untrusted-writers - a reused ordinary candidate stays Writer-free', async function (t) {
   const admin = await create(t)
   const target = await create(t, admin.key)
@@ -1779,8 +1725,6 @@ test('untrusted-writers - a refused hint stays untrusted', async function (t) {
   t.alike(decode(entry.value), { local: 'still' }, 'the local writer still appends')
 })
 
-// an undo clears the trust cache: an answer computed from the old view must
-// not be cached or admitted, and the restored view decides from scratch
 test('untrusted-writers - clear discards trust answers from the old view', async function (t) {
   const TrustedPeers = require('../lib/trusted.js')
   const key = crypto.keyPair().publicKey
@@ -1845,8 +1789,6 @@ test('untrusted-writers - clear discards trust answers from the old view', async
   t.is(await intrinsic.isTrusted(key, reference), true, 'the restored view uses them again')
 })
 
-// clearing trust for an undo also drops the direct seats admitted from the old
-// view: they must not keep reading or land a head
 test('untrusted-writers - a cleared view drops its direct candidates', async function (t) {
   const key = crypto.keyPair().publicKey
   const { ff, writers } = trustedRig(t, key, { length: 2 })
@@ -1874,8 +1816,6 @@ test('untrusted-writers - a cleared view drops its direct candidates', async fun
   writers.auto.trusted.resume()
 })
 
-// invalidating a view keeps pinned seats and ordinary ownership: only the
-// direct ref admitted from the old view is dropped
 test('untrusted-writers - an undo keeps pinned and ordinary direct owners', async function (t) {
   const pinnedKey = crypto.keyPair().publicKey
   const sharedKey = crypto.keyPair().publicKey
@@ -1909,8 +1849,6 @@ test('untrusted-writers - an undo keeps pinned and ordinary direct owners', asyn
   writers.unrefFastForward(ordinary)
 })
 
-// a shared head an ordinary owner also read is independently justified: an
-// undo may drop the direct ref without making the head unlandable
 test('untrusted-writers - an ordinary read keeps a shared head valid', async function (t) {
   const key = crypto.keyPair().publicKey
   const { ff, core, writers } = trustedRig(t, key, { length: 2 })
@@ -1935,10 +1873,6 @@ test('untrusted-writers - an ordinary read keeps a shared head valid', async fun
   writers.unrefFastForward(ff)
 })
 
-// an undo must scrub a detached direct seat's contribution even while an
-// ordinary owner keeps the candidate: the verified ordinary head is the
-// fallback, a direct-only result and run may not land, and ordinary ownership
-// elsewhere is untouched
 test('untrusted-writers - an undo restores the fallback of a detached seat', function (t) {
   const key = crypto.keyPair().publicKey
   const otherKey = crypto.keyPair().publicKey
@@ -2002,8 +1936,6 @@ test('untrusted-writers - an undo restores the fallback of a detached seat', fun
   writers.unrefFastForward(other)
 })
 
-// an answer computed before an undo must not be retried through the old view,
-// or the new epoch would cache a head the restored view never named
 test('untrusted-writers - a trust retry reads the restored view', async function (t) {
   const TrustedPeers = require('../lib/trusted.js')
   const { Writer } = require('../lib/writers.js')
@@ -2051,8 +1983,6 @@ test('untrusted-writers - a trust retry reads the restored view', async function
   t.alike(seen, [newView], 'the retry read the restored view')
 })
 
-// a real undo keeps pinned ownership and the last ordinary head, while the
-// direct head and result admitted from the old view are gone
 test('untrusted-writers - a real undo restores the verified ordinary head', async function (t) {
   const topo = require('../lib/topo.js')
   const { target, mirror, undoHead } = await undoRig(t)
@@ -2115,8 +2045,7 @@ test('untrusted-writers - a real undo restores the verified ordinary head', asyn
   t.ok(mirror.writers.hintedFastForwards.has(pinned), 'pinned ownership survives the undo')
 })
 
-// an undo may restore an empty view: the first move makes it current and the
-// caller's repeat is a no-op, including for hyperbee2's EMPTY root
+// the caller's repeat of the move is a no-op, including for hyperbee2's empty root
 test('untrusted-writers - an empty restored view moves once and resumes', async function (t) {
   const topo = require('../lib/topo.js')
   const { mirror } = await undoRig(t)
@@ -2146,9 +2075,6 @@ test('untrusted-writers - an empty restored view moves once and resumes', async 
   t.is(updates, 1, 'the empty root moved once')
 })
 
-// an undo re-decides the bounded nominations against the restored view: the
-// seats reopen only the signed tip, a fresh same-key announcement coalesces
-// with the carried hint and deadline, and the retry is back before any answer
 test('untrusted-writers - an undo restores nominations from the signed tip', async function (t) {
   const { target, mirror, undoHead } = await undoRig(t)
   const writers = mirror.writers
@@ -2206,7 +2132,6 @@ test('untrusted-writers - an undo restores nominations from the signed tip', asy
   await undoOnce(mirror, undoHead)
   await waitFor(() => release !== null, { timeout: 5000 })
 
-  // the one retry is back before any seat answer and coalesces normally
   t.ok(writers._directRetry, 'the deferred retry was re-armed before the seats settled')
   t.is(writers._directRetry.length, 9, 'a same-key retry from the pause kept the higher length')
   t.is(writers._directRetry.deadline, retryDeadline - 2000, 'the earliest deadline wins')
@@ -2247,8 +2172,6 @@ test('untrusted-writers - an undo restores nominations from the signed tip', asy
   )
 })
 
-// a pinned wakeup can admit a fresh seat during the pause: the restored
-// coordinate coalesces into it without losing the larger hint or deadline
 test('untrusted-writers - an undo coalesces a retry into a fresh seat', async function (t) {
   const { mirror, undoHead } = await undoRig(t)
   const writers = mirror.writers
@@ -2280,8 +2203,6 @@ test('untrusted-writers - an undo coalesces a retry into a fresh seat', async fu
   t.absent(writers._directRetry, 'the deferred coordinate was consumed by the seat')
 })
 
-// a restored seat takes its place from a fresh candidate at the bound and
-// leaves it the one deferred retry
 test('untrusted-writers - a restored seat offers its displaced candidate one retry', async function (t) {
   const { mirror, undoHead } = await undoRig(t)
   const writers = mirror.writers
@@ -2323,9 +2244,6 @@ test('untrusted-writers - a restored seat offers its displaced candidate one ret
   t.ok(writers._directFastForward(nominatedKey) === null, 'the retry displaced the restored seat')
 })
 
-// a hanging nomination check holds neither the other seats nor the close: the
-// retry is back at once, denied keys take nothing, and an answer from the
-// closed instance reacquires nothing
 test('untrusted-writers - a hanging nomination holds neither the retry nor close', async function (t) {
   const { mirror, undoHead } = await undoRig(t)
   const writers = mirror.writers
@@ -2388,9 +2306,6 @@ test('untrusted-writers - a hanging nomination holds neither the retry nor close
   t.is(checks, 1, 'only the outstanding restored check ran')
 })
 
-// a second undo overlapping the first carries its unresolved seats into the
-// restored decision: the carried descriptors take the bound first, so fresh
-// live seats never grow it and every unresolved key is answered once
 test('untrusted-writers - a second undo keeps unresolved seats within the bound', async function (t) {
   const { mirror, undoHead } = await undoRig(t)
   const writers = mirror.writers
@@ -2441,8 +2356,6 @@ test('untrusted-writers - a second undo keeps unresolved seats within the bound'
   t.absent(writers._directFastForward(keys[3]), 'the bound admitted no extra seat')
 })
 
-// an unready second direct candidate is displaced by third-key pressure: it
-// still gets one automatic retry even though the first key never progresses
 test('untrusted-writers - a displaced unready candidate retries once', async function (t) {
   const admin = await create(t)
   const target = await create(t, admin.key)
@@ -2523,8 +2436,6 @@ test('untrusted-writers - a displaced unready candidate retries once', async fun
   t.is(decode(entry.value).target, 39, 'the retried signed tip landed')
 })
 
-// an ordinary owner can keep the candidate alive without following its signed
-// tip: a displaced seat on that shared candidate still gets its one retry
 test('untrusted-writers - a displaced shared seat retries once', async function (t) {
   const admin = await create(t)
   const target = await create(t, admin.key)
@@ -2604,8 +2515,6 @@ test('untrusted-writers - a displaced shared seat retries once', async function 
   t.is(seats().length <= 2, true, 'the retry kept the direct bound')
 })
 
-// the landing context is captured when the hint arrives: a trust check that
-// outlives the cleanup still leaves its coordinate a deferred reselection
 test('untrusted-writers - a landing follow-up survives a slow trust check', async function (t) {
   const heldKey = crypto.keyPair().publicKey
   const secondKey = crypto.keyPair().publicKey
@@ -2649,8 +2558,6 @@ test('untrusted-writers - a landing follow-up survives a slow trust check', asyn
   })
 })
 
-// a retry token is kept through the async trust check, so invalidating the
-// view cancels the attempt instead of letting it admit a candidate later
 test('untrusted-writers - invalidating a view cancels a waiting retry', async function (t) {
   const rigKey = crypto.keyPair().publicKey
   const key = crypto.keyPair().publicKey
@@ -2682,8 +2589,6 @@ test('untrusted-writers - invalidating a view cancels a waiting retry', async fu
   )
 })
 
-// a fresh smaller announcement may admit the key before its deferred higher
-// coordinate fires: asking for the seat must carry that higher length over
 test('untrusted-writers - a smaller early admission keeps a higher deferred length', async function (t) {
   const rigKey = crypto.keyPair().publicKey
   const key = crypto.keyPair().publicKey
@@ -2708,8 +2613,6 @@ test('untrusted-writers - a smaller early admission keeps a higher deferred leng
   t.absent(writers._directRetry, 'the deferred token was consumed')
 })
 
-// a seat already spent its one grace before it was displaced: its retry keeps
-// that spent state, arms no timer and still settles instead of lingering
 test('untrusted-writers - a retry after an expired grace does not arm another', async function (t) {
   const key = crypto.keyPair().publicKey
   const { ff, core, writers } = directRig(t, key, { active: true, length: 2 })
@@ -2760,8 +2663,6 @@ test('untrusted-writers - a retry after an expired grace does not arm another', 
   t.teardown(() => again.close())
 })
 
-// a live grace survives a displacement with only the time it has left: the
-// retry neither renews the window nor turns it into an immediate expiry
 test('untrusted-writers - a displaced live grace keeps its remaining time', async function (t) {
   const key = crypto.keyPair().publicKey
   const timeout = 600
@@ -2813,8 +2714,6 @@ test('untrusted-writers - a displaced live grace keeps its remaining time', asyn
   t.teardown(() => again.close())
 })
 
-// an inflated head the drain rejects is not a landing in hand: the displaced
-// seat still gets its retry, while a landable one needs none
 test('untrusted-writers - an unlandable inflated head does not spend the retry', function (t) {
   const key = crypto.keyPair().publicKey
   const { ff, writers } = directRig(t, key, { active: true })
@@ -2833,9 +2732,6 @@ test('untrusted-writers - an unlandable inflated head does not spend the retry',
   t.absent(writers._directRetry, 'a landable candidate needs no retry')
 })
 
-// a candidate shared with an ordinary owner can outlive its direct seat: a new
-// announcement attaches a fresh seat, which must not inherit the retry budget
-// or the announced length of the seat already displaced
 test('untrusted-writers - a new seat on a former shared candidate gets its own retry', async function (t) {
   const key = crypto.keyPair().publicKey
   const { writers } = directRig(t, key, { active: true })
@@ -2877,8 +2773,6 @@ test('untrusted-writers - a new seat on a former shared candidate gets its own r
   writers._cancelDirectRetry()
 })
 
-// a landing candidate can be the second seat: a third key hinted after the
-// system reset must not displace its in-flight same-key follow-up
 test('untrusted-writers - a landing protects its same-key follow-up from pressure', async function (t) {
   const admin = await create(t)
   const target = await create(t, admin.key)
@@ -2972,11 +2866,9 @@ test('untrusted-writers - a landing protects its same-key follow-up from pressur
   t.is(mirror.stats.fastForwards, 2, 'two ordinary landings, no repeat hint')
 })
 
-// a local core double for the direct-watcher tests: tip blocks are supplied by
-// the test. A block that is not there stays pending until `settle`, unless
-// `immediate` resolves it with null. `active` runs the real ActiveWriters
-// consumption path, otherwise the seat only records releases and grace
-// expiries.
+// a local core double for the direct-watcher tests: missing tip blocks stay
+// pending until `settle`, unless `immediate` resolves them with null; `active`
+// runs the real ActiveWriters path, otherwise only releases and expiries are recorded
 function directRig(t, key, opts = {}) {
   const WriterFastForward = require('../lib/fast-forward.js')
   const encoding = require('../lib/encoding.js')

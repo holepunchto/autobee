@@ -345,8 +345,6 @@ test('wakeup - handle malicious wakeup', async function (t) {
   )
 })
 
-// the author's Writer is gone and not a head, but the coordinate the landing
-// reached is still what a new peer, or one already connected, has to hear
 test('wakeup - a landed head is announced after its writer is gone', async function (t) {
   let trusted = null
 
