@@ -1,6 +1,6 @@
 const test = require('brittle')
 const b4a = require('b4a')
-const { create, replicate, sync, encode } = require('./helpers')
+const { create, replicate, replicateAndSync, sync, encode } = require('./helpers')
 
 // Regression tests and mined minimal repros, all originally found via test/fuzz.js's
 // random action sequences - see .repro-scratch/ (untracked) for the seed search,
@@ -106,7 +106,11 @@ async function checkReplayAgreement(t, pool, label) {
 // weights, each unaware of the other's grant.
 test('regression - concurrent conflicting writer grants disagree on final weight', async function (t) {
   const auto1 = await create(t) // genesis, weight 2
+  // give auto2 a system head first: strict flush persistence needs a non-genesis
+  // system before an unknown writer can emit an optimistic batch
+  await auto1.append(encode({ msg: 'seed' }))
   const auto2 = await create(t, auto1.key)
+  await replicateAndSync(auto1, auto2)
 
   // auto1 grants auto2 writer status (weight 1)...
   await auto1.append(encode({ addWriter: auto2.local.id, weight: 1 }))
@@ -157,6 +161,10 @@ test('regression - optimistic self-grant racing a concurrent grant disagrees on 
   await auto1.append(encode({ msg: 'genesis' }))
 
   const auto2 = await create(t, auto1.key)
+
+  // give auto2 the genesis head so its optimistic batch can persist locally; the
+  // grant race below still starts before auto2 learns anything else
+  await replicateAndSync(auto1, auto2)
 
   // order matters here too: this append has to land after auto2 exists
   await auto1.append(encode({ msg: 'm1' }))
@@ -361,8 +369,10 @@ test('consistency #1: replay order diverges (seed 516183319)', async function (t
   await auto1.append(encode({ msg: 'genesis' }))
 
   const auto2 = await create(t, auto1.key) // idx 1
+  await replicateAndSync(auto1, auto2)
   await auto2.append(encode({ addWriter: auto2.local.id, weight: 1 }), { optimistic: true })
   const auto4 = await create(t, auto1.key) // idx 3
+  await replicateAndSync(auto1, auto4)
   await auto1.append(encode({ addWriter: auto4.local.id, weight: 2 }))
   await auto4.append(encode({ msg: 'm7', from: 3 }), { optimistic: true })
   {
@@ -393,6 +403,7 @@ test('consistency #2: replay order diverges (seed 516183320)', async function (t
   await auto1.append(encode({ msg: 'genesis' }))
 
   const auto4 = await create(t, auto1.key) // idx 3
+  await replicateAndSync(auto1, auto4)
   await auto4.append(encode({ addWriter: auto4.local.id, weight: 2 }), { optimistic: true })
   {
     const done = replicate(auto1, auto4)
@@ -516,6 +527,7 @@ test('consistency #5: replay order diverges (seed 516183323)', async function (t
 
   const auto2 = await create(t, auto1.key) // idx 1
   const auto4 = await create(t, auto1.key) // idx 3
+  await replicateAndSync(auto1, auto2, auto4)
   await auto4.append(encode({ addWriter: auto4.local.id, weight: 1 }), { optimistic: true })
   await auto4.append(encode({ addWriter: auto4.local.id, weight: 1 }), { optimistic: true })
   await auto2.append(encode({ addWriter: auto2.local.id, weight: 1 }), { optimistic: true })
@@ -552,6 +564,7 @@ test('consistency #6: replay order diverges (seed 516183324)', async function (t
   await auto1.append(encode({ msg: 'genesis' }))
 
   const auto6 = await create(t, auto1.key) // idx 5
+  await replicateAndSync(auto1, auto6)
   await auto6.append(encode({ addWriter: auto6.local.id, weight: 2 }), { optimistic: true })
   await auto1.append(encode({ addWriter: auto6.local.id, weight: 3 }))
   {
@@ -581,6 +594,7 @@ test('consistency #7: replay order diverges (seed 516183325)', async function (t
   await auto1.append(encode({ msg: 'genesis' }))
 
   const auto4 = await create(t, auto1.key) // idx 3
+  await replicateAndSync(auto1, auto4)
   await auto1.append(encode({ addWriter: auto4.local.id, weight: 3 }))
   await auto4.append(encode({ msg: 'm12', from: 3 }), { optimistic: true })
   {
@@ -606,6 +620,7 @@ test('consistency #8: replay order diverges (seed 516183328)', async function (t
 
   const auto2 = await create(t, auto1.key) // idx 1
   const auto5 = await create(t, auto1.key) // idx 4
+  await replicateAndSync(auto1, auto2, auto5)
   await auto5.append(encode({ addWriter: auto5.local.id, weight: 3 }), { optimistic: true })
   await auto5.append(encode({ addWriter: auto2.local.id, weight: 2 }))
   await auto2.append(encode({ msg: 'm12', from: 1 }), { optimistic: true })
@@ -637,6 +652,7 @@ test('consistency #9: replay order diverges (seed 516183329)', async function (t
   await auto1.append(encode({ msg: 'genesis' }))
 
   const auto3 = await create(t, auto1.key) // idx 2
+  await replicateAndSync(auto1, auto3)
   await auto3.append(encode({ addWriter: auto3.local.id, weight: 1 }), { optimistic: true })
   await auto3.append(encode({ addWriter: auto1.local.id, weight: 0 }))
   await auto1.append(encode({ addWriter: auto1.local.id, weight: 0 }))
@@ -669,6 +685,7 @@ test('consistency #10: replay order diverges (seed 516183330)', async function (
 
   const auto2 = await create(t, auto1.key) // idx 1
   const auto3 = await create(t, auto1.key) // idx 2
+  await replicateAndSync(auto1, auto2, auto3)
   await auto3.append(encode({ addWriter: auto3.local.id, weight: 3 }), { optimistic: true })
   await auto2.append(encode({ msg: 'm10', from: 1 }), { optimistic: true })
   await auto3.append(encode({ addWriter: auto2.local.id, weight: 3 }))
@@ -709,6 +726,7 @@ test('consistency #11: non-deterministic tiebreak among tied weights (seed 4)', 
   await a.append(encode({ msg: 'genesis' }))
 
   const b = await create(t, a.key)
+  await replicateAndSync(a, b)
   await b.append(encode({ addWriter: b.local.id, weight: 1 }), { optimistic: true })
   {
     const done = replicate(a, b)

@@ -68,7 +68,7 @@ function appendLinking(auto, value, link) {
 async function legacyPendingWriter(t, bootstrap, peer) {
   const w = await create(t, bootstrap.key)
   const done = replicate(peer, w)
-  await w.update()
+  await sync(peer, w)
 
   const restore = legacyEncodeFor(w.local.key)
   t.teardown(restore)

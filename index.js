@@ -29,6 +29,8 @@ const { Remapper, recoveryPeersConfigured } = require('./lib/remap.js')
 const ApplyView = require('./lib/apply-view.js')
 const UpdateChanges = require('./lib/updates.js')
 const migrations = require('./lib/migrations.js')
+const ScopeLock = require('scope-lock')
+const { AppendBatch, appendAck, abortAppends } = require('./lib/append-batch.js')
 
 const EMPTY_HEAD = { length: 0, key: null }
 const DEFAULT_ACK_THRESHOLD = 32
@@ -144,6 +146,13 @@ module.exports = class Autobee extends ReadyResource {
     this._bootOnlineGuard = new ReadyGuard()
     this._bootOnlineGuard.ready().catch(safetyCatch)
 
+    this._appendLock = new ScopeLock()
+    this._appendBatch = null
+    this._appendAborted = false
+    this._appendError = null
+    this._appendWaits = new Set()
+    this._appendChanged = new Signal()
+
     this._now = handlers.now || Date.now // overridable for clock-drift tests
     this._preapply = handlers.preapply || null
     this._preApplied = false
@@ -164,6 +173,9 @@ module.exports = class Autobee extends ReadyResource {
 
     this.interrupted = null
     this._interrupting = false
+    // the first fatal failure, so an automatic close can carry the real cause
+    // to anything already pending instead of a later, less specific one
+    this._fatalError = null
     this._onErrorBound = this._onError.bind(this)
     this._warn = emitWarning.bind(this)
     this._onGroupUpdateBound = this._onGroupUpdate.bind(this)
@@ -248,6 +260,18 @@ module.exports = class Autobee extends ReadyResource {
   // state boot unless one is pending and defers it to the background if so -
   // anything needing the booted system must wait on the boot guard
   async _open() {
+    try {
+      await this._openUnsafe()
+    } catch (err) {
+      // ready-resource closes on a failed open, latching the real cause first
+      // keeps that automatic close from masking a failure after the guards
+      // opened (e.g. a late _updateAcking failure)
+      this._latchError(err)
+      throw err
+    }
+  }
+
+  async _openUnsafe() {
     this._prebooting = this._preBoot()
 
     let result = null
@@ -272,6 +296,7 @@ module.exports = class Autobee extends ReadyResource {
       this.writers = new ActiveWriters(this)
     } catch (err) {
       // unblock the guard awaiters (bee preloads, bumps, wakeups, flushes)
+      this._latchError(err)
       this._bootGuard.destroy(err)
       this._bootOnlineGuard.destroy(err)
       throw err
@@ -397,8 +422,16 @@ module.exports = class Autobee extends ReadyResource {
     ]
   }
 
+  close() {
+    // close() waits on a pending opening, but appenders must settle as soon
+    // as close is requested, so abort them before delegating
+    abortAppends(this)
+    return super.close()
+  }
+
   async _close() {
     this._interrupting = true
+    abortAppends(this)
     this._bumpSignal.notify()
     if (this._remapper !== null) this._remapper.destroy()
 
@@ -532,6 +565,7 @@ module.exports = class Autobee extends ReadyResource {
     try {
       await this._bootUnsafe()
     } catch (err) {
+      this._latchError(err)
       this._bootGuard.destroy(err)
       throw err
     }
@@ -618,6 +652,7 @@ module.exports = class Autobee extends ReadyResource {
 
       await this._bump(true)
     } catch (err) {
+      this._latchError(err)
       this._bootOnlineGuard.destroy(err)
       return
     }
@@ -657,12 +692,19 @@ module.exports = class Autobee extends ReadyResource {
   interrupt(reason) {
     asserts.assert(!!this._host.applying, 'Interrupt is only allowed in apply')
     this._interrupting = true
+    abortAppends(this)
     if (reason) this.interrupted = reason
     throw INTERRUPT
   }
 
   getLastError() {
     return this._lastError
+  }
+
+  // the first fatal failure wins: it is what an automatic close reports to
+  // operations that were already pending
+  _latchError(err) {
+    if (this._fatalError === null) this._fatalError = err
   }
 
   _onError(err) {
@@ -676,6 +718,7 @@ module.exports = class Autobee extends ReadyResource {
       return
     }
 
+    this._latchError(err)
     this.close().catch(safetyCatch)
 
     // if no one is listening we should crash! we cannot rely on the EE here
@@ -900,7 +943,14 @@ module.exports = class Autobee extends ReadyResource {
 
           await this._flushLocal()
 
-          if (!this._interrupting) await this.writers.refresh()
+          if (!this._interrupting) {
+            await this.writers.refresh()
+            // the local block is on disk: a flushing batch releases the writer
+            // here, before its own update hook runs. Only physical persistence
+            // on the pinned core is commit evidence.
+            const batch = this._appendBatch
+            if (batch !== null && batch._persisted()) batch._release()
+          }
         } finally {
           if (this.bumping === 1) this.bumping = 0
           else this.bumping = 1
@@ -1097,6 +1147,10 @@ module.exports = class Autobee extends ReadyResource {
   }
 
   async _rotateLocalWriter(newLocal) {
+    // a pinned batch owns the old writer, its projected positions are on that
+    // core: the release bumps, so this is retried once it lets go
+    if (this._appendBatch !== null) return
+
     asserts.assert(!this.appending, 'Cannot rotate a newLocal writer if an append is in progress')
 
     const oldLocal = this.local
@@ -1104,7 +1158,6 @@ module.exports = class Autobee extends ReadyResource {
     this.local = newLocal
     await this.writers.rotateLocalWriter(this.local)
 
-    this._updateLocalCore = null
     this._ackFlushes = -1
 
     this.local.setUserData('referrer', this.key)
@@ -1116,6 +1169,11 @@ module.exports = class Autobee extends ReadyResource {
     await oldLocal.close()
 
     await this._updateAcking()
+
+    // a later setLocal may already be queued: only clear our own request
+    if (this._updateLocalCore === newLocal) this._updateLocalCore = null
+
+    this._appendChanged.notify()
 
     // done, soft restart
     this.emit('rotate-local-writer')
@@ -1259,16 +1317,56 @@ module.exports = class Autobee extends ReadyResource {
     }
   }
 
-  async _collectApprovals() {
+  // a fast-forward landing asks for a fresh scan
+  _requestApprovalCheck() {
+    this._approvalCheck = true
+  }
+
+  // take the scan hints synchronously, before any read: a change raised while
+  // the scan runs stays set for the next round instead of being consumed behind
+  // it. A preparation that never persists gives back exactly what it took.
+  _takeApprovalHints() {
+    const hints = { changed: this.system.promotions.changed, check: this._approvalCheck }
+    this.system.promotions.changed = false
+    this._approvalCheck = false
+    return hints
+  }
+
+  _rearmApprovalHints(hints) {
+    if (hints === null) return
+    if (hints.changed) this.system.promotions.changed = true
+    if (hints.check) this._approvalCheck = true
+  }
+
+  // called from the batch only after its carrier blocks are on disk and before
+  // the writer lease is handed off: an approval is sent once it is a wire fact
+  _approvalsPersisted(approvals) {
+    if (approvals === null) return
+
+    for (const a of approvals) {
+      const hex = b4a.toString(a.key, 'hex')
+      if ((this._approvedPending.get(hex) || 0) < a.weight) {
+        this._approvedPending.set(hex, a.weight)
+      }
+    }
+  }
+
+  // onTake is called with the consumed hints before the scan reads anything,
+  // so the caller can give them back if its wait is cancelled
+  async _collectApprovals(onTake) {
     if (!this.system.promotions.changed && !this._approvalCheck) return null
     if (!this.writers.writable) return null
 
+    const hints = this._takeApprovalHints()
+    if (onTake) onTake(hints)
+
     const standing = await this._standing()
-    if (standing <= 0) return null
+    if (standing <= 0) {
+      this._rearmApprovalHints(hints)
+      return null
+    }
 
-    this.system.promotions.changed = false
-    this._approvalCheck = false
-
+    // nothing this standing can serve is the quiet state: leave it consumed
     if (!this._pendingWork(standing)) return null
 
     const approvals = []
@@ -1285,16 +1383,14 @@ module.exports = class Autobee extends ReadyResource {
       await Promise.all(approving)
     } catch (err) {
       if (this._interrupting) return null
+      this._rearmApprovalHints(hints)
       throw err
     }
 
     if (!approvals.length) return null
 
-    for (const a of approvals) {
-      this._approvedPending.set(b4a.toString(a.key, 'hex'), a.weight)
-    }
-
-    return approvals
+    // not recorded here: a batch that rejects or is discarded never sent them
+    return { approvals }
 
     async function fetchApproval(key, weight, approvals) {
       const hex = b4a.toString(key, 'hex')
@@ -1312,6 +1408,9 @@ module.exports = class Autobee extends ReadyResource {
 
     if (this.writers.localWriter.appending) return false
 
+    // a batch owns the local writer: the release bump re-evaluates this ack
+    if (this._appendLock.locked) return false
+
     if (!this._forceAck) {
       if ((await this._flushesBehind()) < this._ackThreshold) return false
       if (await this._allHeadsTrusted()) return false
@@ -1321,9 +1420,9 @@ module.exports = class Autobee extends ReadyResource {
     const now = this._now()
     const t = Math.max(now, this.system.timestamp)
 
-    this.writers.appendLocal(null, t, { start: 0, end: 0 }, links, false, null, null, null, t - now)
-    this._forceAck = false
-    return true
+    // final eligibility/exclusion checks and the enqueue itself run without an
+    // await, so an acquired batch cannot interleave
+    return appendAck(this, { links, timestamp: t, drift: t - now })
   }
 
   async _allHeadsTrusted() {
@@ -1561,73 +1660,26 @@ module.exports = class Autobee extends ReadyResource {
     await this._bump(false)
   }
 
+  // an exclusive batch on the local writer, see lib/append-batch.js
+  batch(opts) {
+    return new AppendBatch(this, opts)
+  }
+
   // TODO: a mode that force appends now, a sparse offline peer waits on reads
-  async append(values, { optimistic = false } = {}) {
+  async append(values, opts = {}) {
     if (this.closing) throw new Error('Autobee closed')
 
     this.stats.appends++
 
-    if (!Array.isArray(values)) values = [values]
+    const batch = this.batch(opts)
 
-    if (!this._bootGuard.opened) await this._bootGuard.ready()
-
-    if (!optimistic && this.writers.localWriter.isRemoved) {
-      throw new Error('Not writable')
-    }
-
-    await this.local.ready()
-
-    const links = this.system.getLinks(this.local.key)
-    const hash = this.system.hash
-
-    // never stamp before anything we link, but record how far our clock lagged
-    const now = this._now()
-    const t = Math.max(now, this.system.timestamp)
-    const drift = t - now
-    const batch = []
-
-    const rec = await this.system.get(this.local.key)
-    let witness = null
-    if (rec) {
-      const hint = await this.system.grantHint(this.local.key)
-      if (hint && hint.weight > currentWeight(rec)) {
-        witness = { weight: hint.weight, link: { key: hint.key, length: hint.length } }
+    try {
+      for (const value of Array.isArray(values) ? values : [values]) {
+        await batch.append(value)
       }
-    }
-
-    const approvals = optimistic ? null : await this._collectApprovals()
-
-    for (let i = 0; i < values.length; i++) {
-      const value = values[i]
-      const buffer = typeof value === 'string' ? b4a.from(value) : value
-      const lnk = i === 0 ? links : []
-      const node = this.writers.appendLocal(
-        buffer,
-        t,
-        { start: i, end: values.length - 1 - i },
-        lnk,
-        optimistic,
-        i === 0 ? witness : null,
-        i === 0 ? approvals : null,
-        i === 0 ? hash : null,
-        drift
-      )
-      batch.push(node)
-    }
-
-    const last = batch[batch.length - 1]
-    let fastForwards = this.stats.fastForwards
-
-    await this._bump(false)
-
-    // a fast-forward can take a drain over before our nodes went in
-    while (
-      this.stats.fastForwards !== fastForwards &&
-      this.writers.localWriter.queue.includes(last) &&
-      !this.closing
-    ) {
-      fastForwards = this.stats.fastForwards
-      await this._bump(false)
+      await batch.flush()
+    } finally {
+      await batch.close()
     }
   }
 
@@ -1725,7 +1777,7 @@ module.exports = class Autobee extends ReadyResource {
     if (this._remapper !== null && this._remapper.finished) this._remapper = null
     if (!this.remapped && this._remapper === null) this._startRemap()
 
-    this._approvalCheck = true
+    this._requestApprovalCheck()
 
     // process any wakeup while fast-forward itself was in flight
     await this._applyWakeupHints()

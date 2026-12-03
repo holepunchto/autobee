@@ -15,7 +15,8 @@ const {
   dump,
   moveTo,
   apply,
-  waitFor
+  waitFor,
+  within
 } = require('./helpers')
 
 // predates the moveTo removal
@@ -57,7 +58,7 @@ test('conservative ff skips a view nobody holds whole', async function (t) {
   })
 
   // the only peer serves the oplog and system whole, but a view with a hole
-  t.teardown(await sparseViewMirror(t, auto1, auto2))
+  t.teardown(await sparseMirror(t, auto1, auto2))
 
   const head = { key: auto1.local.key, length: auto1.local.length }
 
@@ -77,7 +78,7 @@ test('conservative: false lands on the sparse view', async function (t) {
     fastForward: { conservative: false }
   })
 
-  t.teardown(await sparseViewMirror(t, auto1, auto2))
+  t.teardown(await sparseMirror(t, auto1, auto2))
 
   const head = { key: auto1.local.key, length: auto1.local.length }
 
@@ -691,9 +692,7 @@ test('cancelling a fast-forward cancels the warmup reads', async function (t) {
   t.absent(result, 'the cancelled fast-forward produced no result')
 })
 
-// a corestore that holds the oplog and system whole, and the view minus its
-// first block, connected to auto2 - so nobody advertises the view contiguous
-async function sparseViewMirror(t, auto1, auto2) {
+async function sparseMirror(t, auto1, auto2, { oplogSkip = -1, viewStart = 1 } = {}) {
   const dir = await t.tmp()
   const mirror = new Corestore(dir + '/mirror', { manifestVersion: 2 })
   t.teardown(() => mirror.close())
@@ -710,17 +709,31 @@ async function sparseViewMirror(t, auto1, auto2) {
   const s2 = mirror.replicate(false)
   s1.pipe(s2).pipe(s1)
 
-  await oplogCopy.download({ start: 0, end: auto1.local.length }).done()
-  await systemCopy.download({ start: 0, end: system.length }).done()
-  await viewCopy.download({ start: 1, end: view.length }).done()
+  try {
+    const ranges =
+      oplogSkip === -1
+        ? [{ start: 0, end: auto1.local.length }]
+        : [
+            { start: 0, end: oplogSkip },
+            { start: oplogSkip + 1, end: auto1.local.length }
+          ]
 
-  t.ok(view.length > 1, 'the view has more than one block')
-  t.is(viewCopy.contiguousLength, 0, 'the mirror has a hole at the start of the view')
-  t.is(systemCopy.contiguousLength, system.length, 'the mirror holds the system whole')
+    for (const range of ranges) {
+      if (range.end > range.start) await within(oplogCopy.download(range).done())
+    }
+    await within(systemCopy.download({ start: 0, end: system.length }).done())
+    await within(viewCopy.download({ start: viewStart, end: view.length }).done())
 
-  s1.destroy()
-  s2.destroy()
-  await Promise.all([oplogCopy.close(), systemCopy.close(), viewCopy.close()])
+    if (viewStart > 0) {
+      t.ok(view.length > 1, 'the view has more than one block')
+      t.is(viewCopy.contiguousLength, 0, 'the mirror has a hole at the start of the view')
+    }
+    t.is(systemCopy.contiguousLength, system.length, 'the mirror holds the system whole')
+  } finally {
+    s1.destroy()
+    s2.destroy()
+    await Promise.all([oplogCopy.close(), systemCopy.close(), viewCopy.close()])
+  }
 
   const s3 = mirror.replicate(true)
   const s4 = auto2.store.replicate(false)
@@ -731,6 +744,67 @@ async function sparseViewMirror(t, auto1, auto2) {
     s4.destroy()
   }
 }
+
+test('a move that rewinds membership releases an oversized optimistic batch', async function (t) {
+  const a = await create(t)
+  await a.append(encode({ seed: true }))
+
+  const b = await create(t, a.key)
+  await a.append(encode({ addWriter: b.local.id }))
+  await a.append(encode({ removeWriter: b.local.id }))
+
+  // omit the writer-add block: its grant cannot replay after the rewind
+  t.teardown(await sparseMirror(t, a, b, { oplogSkip: 1, viewStart: 0 }))
+
+  await within(moveTo(b, { key: a.local.key, length: a.local.length }))
+  t.is(b.local.length, 0, 'B has not written')
+
+  const writer = b.writers.localWriter
+  const first = b.batch({ optimistic: true })
+  const next = b.batch({ optimistic: true })
+
+  const landing = Promise.withResolvers()
+  const gate = Promise.withResolvers()
+  const applyFastForward = b._applyFastForward
+  // the move is held past the writer's grant: it lowers the optimistic limit
+  b._applyFastForward = async function (ff) {
+    landing.resolve()
+    await gate.promise
+    return applyFastForward.call(this, ff)
+  }
+
+  try {
+    const moved = moveTo(b, { key: a.local.key, length: 1 })
+    await within(landing.promise)
+
+    await within(first.ready())
+    for (let i = 0; i < 33; i++) await first.append(encode({ value: 'x' + i }))
+    const firstFlush = first.flush()
+    await waitFor(() => writer.queue.length === 33)
+
+    const appended = next.append(encode({ value: 'successor' }))
+    appended.catch(() => {})
+
+    gate.resolve()
+    await within(moved)
+
+    await t.exception(within(firstFlush), /Batch flush failed/, 'the refused run fails its flush')
+    t.is(await within(appended), 1, 'the successor appends at position 1')
+  } finally {
+    gate.resolve()
+    b._applyFastForward = applyFastForward
+  }
+
+  t.is(await within(next.flush()), 1, 'the successor flushed behind the released lease')
+  t.is(b.local.length, 1, 'the refused run persisted nothing')
+
+  const block = await b.local.get(0, { wait: false })
+  t.alike(
+    block && decode(encoding.decodeOplog(block).value),
+    { value: 'successor' },
+    'only the successor persisted'
+  )
+})
 
 test('an explicit move lands past a fast-forward stuck in flight, and cancels it', async function (t) {
   const auto1 = await create(t)
