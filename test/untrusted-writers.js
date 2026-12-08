@@ -2,6 +2,7 @@ const test = require('brittle')
 const crypto = require('hypercore-crypto')
 const ID = require('hypercore-id-encoding')
 const b4a = require('b4a')
+const encoding = require('../lib/encoding.js')
 const {
   create,
   replicate,
@@ -659,7 +660,7 @@ test('untrusted-writers - a refused wakeup during a local handoff keeps the inco
   t.is(auto.writers.active.get(b4a.toHex(core.key)), local, 'exactly one writer tracks it')
 })
 
-test('untrusted-writers - a fallback answer that spans a landing does not admit', async function (t) {
+test('untrusted-writers - an invalidated answer asks the restored view again', async function (t) {
   const candidate = crypto.keyPair().publicKey
 
   const auto = await create(t, { isTrusted: () => false })
@@ -668,17 +669,24 @@ test('untrusted-writers - a fallback answer that spans a landing does not admit'
 
   auto.writers.maxUntrustedWriters = 0
 
+  let calls = 0
   let resolveCandidate = null
   let candidateStarted = null
   const candidateCheck = new Promise((resolve) => (candidateStarted = resolve))
 
   auto.trusted.hooks.isTrusted = (key) => {
     if (!b4a.equals(key, candidate)) return false
-    candidateStarted()
-    return new Promise((resolve) => (resolveCandidate = resolve))
-  }
 
-  const admissions = trackAdmissions(auto.writers)
+    calls++
+
+    if (calls === 1) {
+      candidateStarted()
+      return new Promise((resolve) => (resolveCandidate = resolve))
+    }
+
+    // the restored view gives a definite answer instead of hanging a second call
+    return false
+  }
 
   auto.writers.wakeup(candidate, 3)
   await candidateCheck
@@ -688,7 +696,15 @@ test('untrusted-writers - a fallback answer that spans a landing does not admit'
   auto.trusted.resume()
 
   resolveCandidate(true)
-  await Promise.all(admissions.get(b4a.toHex(candidate)))
+
+  await t.execution(
+    waitFor(() => calls === 2),
+    'the restored view decided again'
+  )
+  await t.execution(
+    waitFor(() => auto.writers.admissions.size === 0),
+    'the record settled'
+  )
 
   t.absent(auto.writers.get(candidate), 'the pre-landing answer did not admit')
   t.absent(
@@ -697,13 +713,327 @@ test('untrusted-writers - a fallback answer that spans a landing does not admit'
   )
 })
 
+test('untrusted-writers - an answer during a restore is kept for the restored view', async function (t) {
+  const candidate = crypto.keyPair().publicKey
+  const late = crypto.keyPair().publicKey
+
+  const auto = await create(t, { isTrusted: () => false })
+  await auto.append(encode({ init: true }))
+  await auto.update()
+
+  auto.writers.maxUntrustedWriters = 0
+
+  let calls = 0
+  let release = null
+  let started = null
+  const lookupStarted = new Promise((resolve) => (started = resolve))
+
+  auto.trusted.hooks.isTrusted = (key) => {
+    if (!b4a.equals(key, candidate) && !b4a.equals(key, late)) return false
+
+    calls++
+
+    if (calls === 1) {
+      started()
+      return new Promise((resolve) => (release = resolve))
+    }
+
+    return true
+  }
+
+  const admissions = trackAdmissions(auto.writers)
+
+  auto.writers.wakeup(candidate, 3)
+  await lookupStarted
+
+  auto.trusted.pause()
+  release(true)
+
+  // the paused answer settles without asking anything further
+  await Promise.all(admissions.get(b4a.toHex(candidate)))
+
+  t.is(calls, 1, 'the paused interval asked nothing')
+  t.is(auto.writers.admissions.size, 1, 'the hint is kept')
+  t.absent(auto.writers.get(candidate), 'the paused positive did not admit')
+
+  auto.trusted.resume()
+  await auto.writers.moved()
+
+  await t.execution(
+    waitFor(() => auto.writers.get(candidate) !== null),
+    'the restored view admitted'
+  )
+
+  t.is(calls, 2, 'the restored view decided again')
+  t.is(auto.writers.get(candidate).announcedLength, 3, 'the kept hint kept its length')
+  t.is(auto.writers.admissions.size, 0, 'the record settled')
+
+  // a hint that only ever sees the pause is not asked at all, so a resume
+  // before the move cannot mistake the paused denial for a stable one
+  auto.trusted.pause()
+  auto.writers.wakeup(late, 4)
+
+  t.is(calls, 2, 'no lookup started while paused')
+  t.is(auto.writers.admissions.size, 1, 'the paused hint waits')
+
+  auto.trusted.resume()
+  await auto.writers.moved()
+
+  await t.execution(
+    waitFor(() => auto.writers.get(late) !== null),
+    'the move asked the restored view'
+  )
+
+  const settled = auto.writers.get(late)
+  t.is(calls, 3, 'the restored view decided')
+  t.is(settled && settled.announcedLength, 4, 'at its length')
+  t.is(auto.writers.admissions.size, 0, 'the paused record settled')
+})
+
+test('untrusted-writers - cap-refused admissions are bounded and coalesced', async function (t) {
+  const keys = randomWriters(3)
+
+  const auto = await create(t, { isTrusted: () => false })
+  await auto.append(encode({ init: true }))
+  await auto.update()
+
+  auto.writers.maxUntrustedWriters = 0
+  auto.writers.maxAdmissions = 2
+
+  const calls = []
+  const lookups = new Map()
+  const [first, second, third] = keys.map((key) => b4a.toHex(key))
+  const candidates = new Set([first, second, third])
+
+  auto.trusted.hooks.isTrusted = (key) => {
+    const hex = b4a.toHex(key)
+    // the local writer is looked up by ordinary drains, the hints are not
+    if (!candidates.has(hex)) return false
+    calls.push(hex)
+    return new Promise((resolve, reject) => lookups.set(hex, { resolve, reject }))
+  }
+
+  auto.writers.wakeup(keys[0], 1)
+  auto.writers.wakeup(keys[0], 4)
+  auto.writers.wakeup(keys[1], 1)
+  auto.writers.wakeup(keys[2], 2)
+
+  t.is(calls.length, 2, 'the duplicate and the hint past the budget started no lookup')
+  t.is(auto.writers.admissions.size, 2, 'the budget bounds the held hints')
+
+  // the stalled hooks are not waited on by a drain
+  await auto.update()
+  t.pass('a stalled admission does not block the drain')
+
+  // a definite negative frees a slot and is not asked again
+  lookups.get(second).resolve(false)
+  await t.execution(
+    waitFor(() => auto.writers.admissions.size === 1),
+    'the negative freed a slot'
+  )
+  t.is(calls.length, 2, 'a stable negative was not retried')
+
+  auto.writers.wakeup(keys[2], 2)
+  await t.execution(
+    waitFor(() => calls.length === 3),
+    'the dropped hint was retried'
+  )
+
+  // a throwing hook frees its slot too
+  lookups.get(third).reject(new Error('hook refused'))
+  await t.execution(
+    waitFor(() => auto.writers.admissions.size === 1),
+    'the throwing hook freed a slot'
+  )
+
+  auto.writers.wakeup(keys[2], 2)
+  await t.execution(
+    waitFor(() => calls.length === 4),
+    'the later announcement asked again'
+  )
+
+  lookups.get(first).resolve(true)
+  lookups.get(third).resolve(true)
+  await t.execution(
+    waitFor(() => auto.writers.admissions.size === 0),
+    'every record settled'
+  )
+
+  const a = auto.writers.get(keys[0])
+  t.ok(a, 'the trusted hint was admitted')
+  t.is(a.announcedLength, 4, 'the greatest coalesced length was announced')
+
+  const c = auto.writers.get(keys[2])
+  t.ok(c, 'the retried hint was admitted')
+  t.is(c.announcedLength, 2, 'and kept its length')
+})
+
+test('untrusted-writers - a pinned hint is not stranded behind stalled admissions', async function (t) {
+  const [blocked, alsoBlocked, pinned, idle] = randomWriters(4)
+
+  const auto = await create(t, { isTrusted: () => false })
+  await auto.append(encode({ init: true }))
+  await auto.update()
+
+  auto.writers.maxUntrustedWriters = 0
+  auto.writers.maxAdmissions = 2
+
+  const waiting = new Set([b4a.toHex(blocked), b4a.toHex(alsoBlocked)])
+  const lookups = new Map()
+  let calls = 0
+
+  auto.trusted.hooks.isTrusted = (key) => {
+    const hex = b4a.toHex(key)
+    if (!waiting.has(hex)) return false
+    calls++
+    return new Promise((resolve) => lookups.set(hex, resolve))
+  }
+
+  // unrelated lookups fill the budget
+  auto.writers.wakeup(blocked, 1)
+  auto.writers.wakeup(alsoBlocked, 1)
+  await t.execution(
+    waitFor(() => lookups.size === 2),
+    'the blocking lookups started'
+  )
+
+  t.is(auto.writers.admissions.size, 2, 'the budget is full')
+
+  // a new key the host pins needs neither lookup nor slot
+  auto.trusted.pin(pinned)
+  auto.writers.wakeup(pinned, 2)
+
+  const writer = auto.writers.get(pinned)
+  t.ok(writer, 'the pinned hint was admitted')
+  t.is(writer.announcedLength, 2, 'at its hinted length')
+  t.is(calls, 2, 'and needed no view lookup')
+  t.is(auto.writers.admissions.size, 2, 'nor an admission slot')
+
+  // a pin that lands while its own hint waits decides that record too
+  auto.trusted.pin(alsoBlocked)
+  auto.writers.wakeup(alsoBlocked, 3)
+
+  const kept = auto.writers.get(alsoBlocked)
+  t.ok(kept, 'the kept hint was admitted once its author was pinned')
+  t.is(kept.announcedLength, 3, 'with the greatest length')
+  t.is(calls, 2, 'still without a further lookup')
+  t.is(auto.writers.admissions.size, 2, 'the outstanding lookup still counts')
+
+  // its old answer releases the slot without deciding the pinned key again
+  lookups.get(b4a.toHex(alsoBlocked))(false)
+  await t.execution(
+    waitFor(() => auto.writers.admissions.size === 1),
+    'the settled lookup released its slot'
+  )
+
+  t.is(calls, 2, 'and was not asked again')
+  t.is(auto.writers.get(alsoBlocked), kept, 'the admitted writer stays')
+  t.is(kept.announcedLength, 3, 'at the greatest length')
+
+  // an idle record (a hint that only ever saw the pause) must not become a
+  // handed-off slot with no work left when the host pins its key
+  auto.trusted.pause()
+  auto.writers.wakeup(idle, 1)
+
+  t.is(auto.writers.admissions.size, 2, 'the paused hint holds a slot')
+
+  auto.trusted.resume()
+  auto.trusted.pin(idle)
+  auto.writers.wakeup(idle, 4)
+
+  const promoted = auto.writers.get(idle)
+  t.ok(promoted, 'the pinned idle record was admitted')
+  t.is(promoted && promoted.announcedLength, 4, 'at the greatest length')
+  t.is(auto.writers.admissions.size, 1, 'and its idle slot was dropped')
+  t.is(calls, 2, 'without a view lookup')
+})
+
+async function storedDrain(auto) {
+  const buf = await auto.local.getUserData('autobee/previous-drain')
+  return buf === null ? 0 : encoding.decodePreviousDrain(buf)
+}
+
+test('untrusted-writers - the boot cursor does not pass an unresolved admission', async function (t) {
+  const key = crypto.keyPair().publicKey
+
+  let resolveLookup = null
+  let lookupStarted = null
+  const started = new Promise((resolve) => (lookupStarted = resolve))
+
+  const auto = await create(t, {
+    isTrusted(k) {
+      if (!b4a.equals(k, key)) return false
+      lookupStarted()
+      return new Promise((resolve) => (resolveLookup = resolve))
+    }
+  })
+
+  await auto.append(encode({ init: true }))
+  await auto.update()
+
+  auto.writers.maxUntrustedWriters = 0
+  auto.writers.maxAdmissions = 1
+
+  auto.previousDrain = 1000
+  await auto._storeBoot()
+  t.is(await storedDrain(auto), 1000, 'a settled cursor persists')
+
+  auto.writers.wakeup(key, 3)
+  await started
+
+  auto.previousDrain = 2000
+  await auto._storeBoot()
+  t.is(await storedDrain(auto), 1000, 'an unresolved admission holds the cursor')
+
+  // capacity frees while the admission waits: an ordinary hint now tracks the
+  // writer, so its announce cannot be the bump that releases the cursor
+  auto.writers.maxUntrustedWriters = 2
+  auto.writers.wakeup(key, 3)
+  await auto.update()
+
+  t.ok(auto.writers.get(key), 'the ordinary hint tracked the writer')
+
+  resolveLookup(true)
+
+  await t.execution(
+    waitFor(async () => (await storedDrain(auto)) === 2000),
+    'the cursor advanced'
+  )
+  t.pass('the settled admission lets the cursor advance')
+})
+
+test('untrusted-writers - the boot cursor waits for an admitted writer to open', async function (t) {
+  const key = crypto.keyPair().publicKey
+
+  const auto = await create(t)
+  await auto.append(encode({ init: true }))
+  await auto.update()
+
+  auto.previousDrain = 3000
+  await auto._storeBoot()
+  t.is(await storedDrain(auto), 3000, 'a settled cursor persists')
+
+  // a hint admitted to a Writer whose core is not open yet: the handoff is not done
+  const writer = auto.writers.add(key)
+  t.is(writer.core, null, 'the writer is tracked before it opens')
+
+  auto.previousDrain = 4000
+  await auto._storeBoot()
+  t.is(await storedDrain(auto), 3000, 'an unopened admitted writer holds the cursor')
+
+  await writer.close()
+
+  await auto._storeBoot()
+  t.is(await storedDrain(auto), 4000, 'the closed writer lets the cursor advance')
+})
+
 function trackAdmissions(writers) {
   const pending = new Map()
   const admit = writers._admitTrusted.bind(writers)
 
-  writers._admitTrusted = (key, length) => {
-    const promise = admit(key, length)
-    const hex = b4a.toHex(key)
+  writers._admitTrusted = (record) => {
+    const promise = admit(record)
+    const hex = b4a.toHex(record.key)
     if (!pending.has(hex)) pending.set(hex, [])
     pending.get(hex).push(promise)
     return promise

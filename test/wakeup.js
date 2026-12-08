@@ -395,12 +395,16 @@ test('wakeup - a landed head is announced after its writer is gone', async funct
     'its head is gone too'
   )
 
+  // the activation push is its own path: silence it so the lookup alone answers
+  sender._wakeup._bumpWakeupPeer = () => {}
+
   // a peer that becomes active now gets the cached coordinate from the lookup
   const fresh = await wakeupPeer(t, sender)
+  fresh.announces.length = 0
   fresh.session.lookup(fresh.peer)
 
   await waitFor(() => fresh.announces.some((hint) => b4a.equals(hint.key, key)))
-  t.is(findAnnounce(fresh, key).length, length, 'the new peer heard the exact landing')
+  t.is(findAnnounce(fresh, key).length, length, 'the lookup response carries the landing')
 })
 
 async function wakeupPeer(t, auto) {

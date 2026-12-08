@@ -1517,8 +1517,9 @@ module.exports = class Autobee extends ReadyResource {
 
   _hasUnappliedWriters() {
     for (const w of this.writers.active.values()) {
-      if (w === this.writers.localWriter || w.isFrozen || w.core === null) continue
-      if (w.length < w.core.length) return true
+      if (w === this.writers.localWriter || w.isFrozen) continue
+      // admitted but not opened yet: the hint has not been handed off
+      if (w.core === null || w.length < w.core.length) return true
     }
 
     return false
@@ -1527,7 +1528,8 @@ module.exports = class Autobee extends ReadyResource {
   async _storeBoot() {
     const proms = []
 
-    if (!this._hasUnappliedWriters()) {
+    // a hint still waiting on its admission would be lost by a restart
+    if (!this._hasUnappliedWriters() && !this.writers.hasPendingAdmissions()) {
       this._storedPreviousDrain = this.previousDrain
     }
 
