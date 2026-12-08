@@ -562,3 +562,171 @@ test('untrusted-writers - a landing replaces the view for unresolved answers', a
     'pinned trust survives the landing'
   )
 })
+
+test('untrusted-writers - a deferred tip decides again after a restore', async function (t) {
+  const TrustedPeers = require('../lib/trusted.js')
+  const encoding = require('../lib/encoding.js')
+  const { ActiveWriters, Writer } = require('../lib/writers.js')
+
+  const headKey = crypto.keyPair().publicKey
+  const deniedHead = crypto.keyPair().publicKey
+  const lateHead = crypto.keyPair().publicKey
+  const oldView = { name: 'old' }
+  const restoredView = { name: 'restored' }
+  const lateView = { name: 'late' }
+  const lookups = []
+  let trustedHead = null
+  let blockedHead = null
+  let releaseLookup = null
+
+  const auto = {
+    key: crypto.keyPair().publicKey,
+    system: { isGenesis: () => false, indexers: null, flushes: 0 },
+    _workingView: { view: oldView },
+    bumpSoon() {},
+    openViewAt: () => ({ view: { name: 'opened' }, close: () => Promise.resolve() })
+  }
+
+  auto.trusted = new TrustedPeers(auto, {
+    isTrusted(key, reference) {
+      lookups.push(reference)
+
+      if (blockedHead !== null && b4a.equals(key, blockedHead)) {
+        blockedHead = null
+        return new Promise((resolve) => (releaseLookup = resolve))
+      }
+
+      return trustedHead !== null && b4a.equals(key, trustedHead)
+    }
+  })
+
+  const writers = Object.create(ActiveWriters.prototype)
+  const hints = []
+  writers.auto = auto
+  writers.active = new Map()
+  writers.pending = []
+  writers.fastForwards = new Map()
+  writers.moving = null
+  writers.updateLocalState = () => Promise.resolve()
+  writers.refFastForward = (key) => {
+    const ff = {
+      key,
+      length: 0,
+      hint(length) {
+        this.length = length
+      }
+    }
+    hints.push(ff)
+    return ff
+  }
+  writers.unrefFastForward = () => {}
+
+  let fetches = 0
+
+  function addWriter(authorKey, stampedKey, decode = false) {
+    const block = encoding.encodeOplog({
+      version: 4,
+      timestamp: 1,
+      links: [],
+      batch: null,
+      views: { flushes: 1, system: { key: authorKey, start: 0, length: 2 }, view: null },
+      trusted: [{ key: stampedKey, length: 2 }],
+      witness: null,
+      approvals: null,
+      optimistic: false,
+      value: null,
+      hash: null,
+      weightHint: 0,
+      drift: 0
+    })
+
+    const w = new Writer(writers, authorKey, b4a.toHex(authorKey))
+    w.latestRequested = 2
+    w.core = {
+      key: authorKey,
+      length: 2,
+      setActive() {},
+      get: () => {
+        fetches++
+        return Promise.resolve(block)
+      }
+    }
+
+    if (decode) {
+      w.latest = encoding.decodeOplog(block)
+      w.latestLength = 2
+    }
+
+    writers.active.set(w.id, w)
+    return w
+  }
+
+  const granted = addWriter(crypto.keyPair().publicKey, headKey)
+  const denied = addWriter(crypto.keyPair().publicKey, deniedHead)
+
+  // the view is being restored: no trust decision may advance a writer yet
+  auto.trusted.pause()
+  await Promise.all([granted._fetchLatestBackground(2), denied._fetchLatestBackground(2)])
+
+  t.is(hints.length, 0, 'nothing advances while the view is restored')
+  t.is(granted.latestLength, 2, 'the granted tip is already decoded')
+  t.is(denied.latestLength, 2, 'the denied tip is already decoded')
+
+  // the restored view trusts only one of the stamped heads
+  auto._workingView.view = restoredView
+  trustedHead = headKey
+  auto.trusted.resume()
+
+  await writers.moved()
+
+  await waitFor(() => hints.length === 1)
+  await waitFor(() => lookups.length === 3)
+
+  t.alike(lookups, [restoredView, restoredView, restoredView], 'only the affected tips retried')
+  t.ok(b4a.equals(hints[0].key, headKey), 'the granted writer follows its stamped head')
+  t.is(hints[0].length, 2, 'at its stamped length')
+  t.is(granted.fastForward, hints[0], 'the granted writer owns the candidate')
+  t.is(denied.fastForward, null, 'a restored view that still denies grants nothing')
+  t.is(fetches, 2, 'the retry reused both decoded tips, no refetch or append')
+  t.is(denied.deferred, false, 'a stable denial is cleared')
+
+  // a moved retry can itself be invalidated by a later restore that finishes
+  // after its move walked the writers: it must decide again from the decoded
+  // tip instead of waiting for a tick that may never come
+  const late = addWriter(crypto.keyPair().publicKey, lateHead, true)
+  blockedHead = lateHead
+  late.deferred = true
+
+  await writers.moved()
+
+  t.is(lookups.length, 4, 'the marked tip was retried by the move')
+  t.ok(releaseLookup !== null, 'its lookup is in flight')
+
+  // the restore completes and its move walks the writers while the retry is out
+  auto.trusted.pause()
+  auto._workingView.view = lateView
+  trustedHead = lateHead
+  auto.trusted.resume()
+  await writers.moved()
+
+  t.is(lookups.length, 4, 'the move has nothing to retry behind the in-flight lookup')
+
+  // the stale answer lands after that move: it cannot decide, and retries now
+  releaseLookup(true)
+
+  await waitFor(() => hints.length === 2)
+
+  t.alike(lookups.slice(3), [restoredView, lateView, lateView], 'the stale answer retried')
+  t.ok(b4a.equals(hints[1].key, lateHead), 'the late writer follows its stamped head')
+  t.is(late.fastForward, hints[1], 'from the tip already decoded')
+  t.is(fetches, 2, 'no refetch for the late retry')
+
+  // settled results are final: a move has nothing left to retry
+  await writers.moved()
+
+  t.is(granted.deferred, false, 'a granted tip is settled')
+  t.is(denied.deferred, false, 'a stable denial is settled')
+  t.is(late.deferred, false, 'an invalidated retry settles on the restored view')
+  t.is(lookups.length, 6, 'settled tips are not retried')
+  t.is(hints.length, 2, 'and cannot grant later')
+})
