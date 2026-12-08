@@ -232,6 +232,25 @@ test('basic - append during bump', async function (t) {
   t.ok(auto.writable)
 })
 
+test('basic - appending/appended emit the same nodes at the expected time', async function (t) {
+  t.plan(3)
+
+  const auto = await create(t)
+
+  let appending = null
+  auto.on('appending', (nodes) => {
+    appending = nodes
+    t.is(auto.local.length, 0, 'appending before append')
+  })
+
+  auto.on('appended', (nodes) => {
+    t.is(nodes, appending, 'same nodes as appending')
+    t.is(auto.local.length, 1, 'appended after append')
+  })
+
+  await auto.append(encode({ hello: 'world' }))
+})
+
 test('removing writer #0 keeps the bootstrap session (and wakeup) alive', async function (t) {
   const a = await create(t)
   const b = await create(t, a.key)
