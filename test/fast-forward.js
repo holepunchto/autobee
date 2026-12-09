@@ -769,6 +769,44 @@ test('an explicit move lands past a fast-forward stuck in flight, and cancels it
   auto2.writers.unrefFastForward(stuck)
 })
 
+test('a newer head does not mask an in-flight run the move caught up', async function (t) {
+  const auto = await create(t, { isTrusted: () => true })
+  const flushes = auto.system.flushes
+
+  let caughtUpCancelled = false
+  let aheadCancelled = false
+
+  // heads advertised past the move after the runs started: each run still
+  // compares the flushes it snapshotted
+  const newer = { op: { views: { flushes: flushes + 16 } } }
+
+  auto.writers.fastForwards.set('caught-up', {
+    head: newer,
+    inflating: { flushes },
+    inflated: null,
+    cancel() {
+      caughtUpCancelled = true
+    }
+  })
+
+  auto.writers.fastForwards.set('still-ahead', {
+    head: newer,
+    inflating: { flushes: flushes + 1 },
+    inflated: null,
+    cancel() {
+      aheadCancelled = true
+    }
+  })
+
+  await auto.writers.moved()
+
+  t.ok(caughtUpCancelled, 'the run the move caught up was cancelled')
+  t.absent(aheadCancelled, 'the run still ahead was left alone')
+
+  auto.writers.fastForwards.clear()
+  auto.writers.fastForward = null
+})
+
 // the head in hand, then the dance onto it, the way a writer vouching for it would
 async function inflate(auto, head, opts) {
   const ff = auto.writers.refFastForward(head.key)
