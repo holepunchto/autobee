@@ -1,6 +1,16 @@
 const test = require('brittle')
 const b4a = require('b4a')
-const { create, replicate, replicateAndSync, encode, decode, same, waitFor } = require('./helpers')
+const {
+  create,
+  replicate,
+  replicateAndSync,
+  encode,
+  decode,
+  same,
+  waitFor,
+  dump,
+  apply
+} = require('./helpers')
 
 test('batch - single writer multi-value append', async function (t) {
   const auto1 = await create(t)
@@ -374,4 +384,261 @@ test('batch - writer removed mid-batch-sequence', async function (t) {
   const info = await auto1.system.get(auto2.local.key)
   t.ok(info, 'writer info exists')
   t.ok(info.isRemoved, 'auto2 is marked as removed')
+})
+
+test('batch - onblock defers a remote three-node batch until an explicit update', async function (t) {
+  const auto1 = await create(t)
+
+  const offers = []
+  let armed = false
+
+  const auto2 = await create(t, auto1.key, {
+    fastForward: false,
+    onblock(roomKey, writerKey, firstSeq, count) {
+      offers.push({ roomKey, writerKey, firstSeq, count })
+      return !armed
+    }
+  })
+
+  await auto1.append(encode({ addWriter: auto2.local.id }))
+  await replicateAndSync(auto1, auto2)
+  t.ok(auto2.writable, 'auto2 is a writer')
+
+  offers.length = 0
+  const before = await dump(auto2)
+  const firstSeq = auto1.local.length
+  armed = true
+
+  const done = replicate(auto1, auto2)
+  t.teardown(done)
+
+  await auto1.append([
+    encode({ msg: 'denied-1' }),
+    encode({ msg: 'denied-2' }),
+    encode({ msg: 'denied-3' })
+  ])
+
+  await waitFor(() => offers.length > 0).catch(() => {})
+  t.ok(offers.length > 0, 'the ready batch was offered')
+  if (offers.length === 0) return
+  await auto2.updated()
+
+  t.is(offers.length, 1, 'the ready batch was offered once')
+  t.ok(b4a.equals(offers[0].roomKey, auto2.key), 'the room key is db.key')
+  t.ok(b4a.equals(offers[0].writerKey, auto1.local.key), 'the writer key is its oplog key')
+  t.is(offers[0].firstSeq, firstSeq, 'firstSeq is the writer length before the append')
+  t.is(offers[0].count, 3, 'count is the batch size')
+  t.is(await dump(auto2), before, 'the reader did not apply the batch')
+
+  await auto2.wakeup({ key: auto1.local.key, length: auto1.local.length })
+  await auto2.updated()
+  t.is(offers.length, 1, 'a background bump did not offer the batch again')
+  t.is(await dump(auto2), before, 'the view is still unchanged')
+
+  armed = false
+  await auto2.update()
+
+  const prefix = b4a.toString(auto1.local.key, 'hex') + '.'
+  const applied = []
+  for (let i = 1; i <= 3; i++) {
+    const entry = await auto2.view.get(b4a.from('#' + String(i).padStart(6, '0')))
+    applied.push(b4a.toString(entry.value))
+  }
+
+  t.alike(
+    applied,
+    [1, 2, 3].map((i) => prefix + (firstSeq + i)),
+    'all three arrived in writer order'
+  )
+  t.is(offers.length, 2, 'the explicit retry offered the batch again')
+})
+
+test('batch - a deferred room still applies local writes and closes cleanly', async function (t) {
+  const auto1 = await create(t)
+
+  const offers = []
+  let allow = true
+
+  const auto2 = await create(t, auto1.key, {
+    fastForward: false,
+    onblock(roomKey, writerKey, firstSeq, count) {
+      offers.push({ roomKey, writerKey, firstSeq, count })
+      return allow
+    }
+  })
+
+  await auto1.append(encode({ addWriter: auto2.local.id }))
+  await replicateAndSync(auto1, auto2)
+
+  offers.length = 0
+  allow = false
+
+  const done = replicate(auto1, auto2)
+  t.teardown(done)
+  await auto1.append([encode({ msg: 'one' }), encode({ msg: 'two' }), encode({ msg: 'three' })])
+
+  await waitFor(() => offers.length > 0).catch(() => {})
+  t.ok(offers.length > 0, 'the remote batch was offered')
+  if (offers.length === 0) return
+  await auto2.updated()
+
+  await auto2.append(encode({ msg: 'local' }))
+
+  const latest = await auto2.view.get(b4a.from('latest'))
+  t.alike(decode(latest.value), { msg: 'local' }, 'the local append applied while parked')
+
+  await auto2.close()
+  t.pass('closed cleanly while a remote batch stays deferred')
+})
+
+test('batch - one scheduler can park a room and keep another running', async function (t) {
+  const scheduler = {
+    parked: new Set(),
+    offers: [],
+    onblock(roomKey, writerKey, firstSeq, count) {
+      this.offers.push({ roomKey, writerKey, firstSeq, count })
+      return !this.parked.has(b4a.toString(roomKey, 'hex'))
+    }
+  }
+
+  const hook = (roomKey, writerKey, firstSeq, count) =>
+    scheduler.onblock(roomKey, writerKey, firstSeq, count)
+
+  const a1 = await create(t)
+  const a2 = await create(t, a1.key, { fastForward: false, onblock: hook })
+  const b1 = await create(t)
+  const b2 = await create(t, b1.key, { fastForward: false, onblock: hook })
+
+  await a1.append(encode({ addWriter: a2.local.id }))
+  await b1.append(encode({ addWriter: b2.local.id }))
+  await replicateAndSync(a1, a2)
+  await replicateAndSync(b1, b2)
+  t.ok(a2.writable && b2.writable, 'both rooms have a writable reader')
+
+  scheduler.offers.length = 0
+  scheduler.parked.add(b4a.toString(a2.key, 'hex'))
+
+  const beforeA = await dump(a2)
+
+  const doneA = replicate(a1, a2)
+  const doneB = replicate(b1, b2)
+  t.teardown(doneA)
+  t.teardown(doneB)
+
+  await a1.append(encode({ room: 'a' }))
+  await b1.append(encode({ room: 'b' }))
+
+  await waitFor(() => scheduler.offers.some((o) => b4a.equals(o.roomKey, b2.key))).catch(() => {})
+  await waitFor(async () => {
+    const entry = await b2.view.get(b4a.from('latest'))
+    return entry !== null && decode(entry.value).room === 'b'
+  })
+  await a2.updated()
+
+  t.ok(
+    scheduler.offers.some((o) => b4a.equals(o.roomKey, a2.key)),
+    'the parked room was offered its batch'
+  )
+  t.ok(
+    scheduler.offers.some((o) => b4a.equals(o.roomKey, b2.key)),
+    'the running room was offered its batch'
+  )
+  t.is(await dump(a2), beforeA, 'the parked room did not apply its batch')
+  t.alike(
+    decode((await b2.view.get(b4a.from('latest'))).value),
+    { room: 'b' },
+    'the running room applied its batch'
+  )
+})
+
+test('batch - a non-boolean onblock result is an error, not a grant', async function (t) {
+  const auto1 = await create(t)
+
+  let armed = false
+  const applied = []
+
+  const auto2 = await create(t, auto1.key, {
+    fastForward: false,
+    onblock() {
+      return armed ? Promise.resolve(true) : true
+    },
+    apply(nodes, view, host) {
+      for (const node of nodes) applied.push(b4a.toString(node.key, 'hex') + '.' + node.length)
+      return apply(nodes, view, host)
+    }
+  })
+
+  await auto1.append(encode({ addWriter: auto2.local.id }))
+  await replicateAndSync(auto1, auto2)
+
+  applied.length = 0
+  armed = true
+
+  const done = replicate(auto1, auto2)
+  t.teardown(done)
+
+  const failed = new Promise((resolve) => auto2.once('error', resolve))
+
+  await auto1.append(encode({ msg: 'must-not-apply' }))
+  await auto2.wakeup({ key: auto1.local.key, length: auto1.local.length })
+
+  const error = await Promise.race([
+    failed,
+    new Promise((resolve) => setTimeout(resolve, 2000, null))
+  ])
+
+  t.ok(error, 'the non-boolean result surfaced through the error path')
+  t.ok(error && /boolean/.test(error.message), 'the error names the boolean contract')
+  t.is(auto2.getLastError(), error, 'the error went through the usual handler path')
+  t.is(applied.length, 0, 'nothing was admitted')
+})
+
+test('batch - a deferred room converges after overlapping writers force a reorder', async function (t) {
+  const auto1 = await create(t)
+
+  const offers = []
+  let armed = false
+
+  const auto2 = await create(t, auto1.key, {
+    fastForward: false,
+    onblock(roomKey, writerKey, firstSeq, count) {
+      offers.push({ roomKey, writerKey, firstSeq, count })
+      return !armed
+    }
+  })
+
+  const auto3 = await create(t, auto1.key)
+
+  await auto1.append(encode({ addWriter: auto2.local.id }))
+  await auto1.append(encode({ addWriter: auto3.local.id }))
+  await replicateAndSync(auto1, auto2, auto3)
+
+  await auto1.append(encode({ msg: 'from-1' }))
+  await auto2.append(encode({ msg: 'from-2' }))
+  await auto3.append(encode({ msg: 'from-3' }))
+
+  // auto1 is the heavier writer, so its late batch has to go before auto3's
+  await replicateAndSync(auto2, auto3)
+
+  offers.length = 0
+  const before = await dump(auto2)
+  const undos = auto2.stats.undos
+  armed = true
+
+  const done = replicate(auto1, auto2)
+  t.teardown(done)
+
+  await waitFor(() => offers.length > 0).catch(() => {})
+  t.ok(offers.length > 0, 'the late batch was offered')
+  if (offers.length === 0) return
+  await auto2.updated()
+  t.is(await dump(auto2), before, 'the late batch stayed deferred')
+
+  armed = false
+  await auto2.update()
+
+  t.ok(auto2.stats.undos > undos, 'the late batch forced an undo')
+
+  await replicateAndSync(auto1, auto2, auto3)
+  t.ok(await same(auto1, auto2, auto3), 'all three converge')
 })

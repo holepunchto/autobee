@@ -83,6 +83,7 @@ Options:
   mostRecentTrusted (target, reference) {}, // the head we vouch for, see Fast-forward
   warmup (view) {},              // prepare a candidate view, see Fast-forward
   ackThreshold: 32,              // flushes we may fall behind before acking, see Acking
+  onblock (roomKey, writerKey, firstSeq, count) {}, // sync remote batch admission, see Catch-up throttling
   fastForward: {}                // see Fast-forward
 }
 ```
@@ -138,7 +139,7 @@ other node, and closes the db.
 
 #### `await db.update()`
 
-Trigger a new apply cycle. Useful after replication to process new data.
+Trigger a new apply cycle. Useful after replication to process new data. Also reopens remote admission after `onblock` returned `false` (see Catch-up throttling).
 
 #### `await db.updated()`
 
@@ -233,6 +234,26 @@ Create an anchor node. Returns `{ key, length }`. Anchors are used to create a v
 #### `host.genesis`
 
 `true` if the system has not yet processed any nodes. Use this to bootstrap the first writer.
+
+### Catch-up throttling
+
+An optional synchronous `onblock(roomKey, writerKey, firstSeq, count)` decides whether a new remote writer batch is admitted. `roomKey` is `db.key`, `writerKey` is the writer's oplog public key, and the batch covers zero-based sequence numbers `[firstSeq, firstSeq + count)`. Return `true` to admit the whole batch or `false` to defer it. One scheduler can serve every room:
+
+```js
+const a = new Autobee(storeA, keyA, { apply, onblock })
+const b = new Autobee(storeB, keyB, { apply, onblock })
+
+function onblock(roomKey, writerKey, firstSeq, count) {
+  return scheduler.admit(roomKey, count)
+}
+
+// when the room is allowed to catch up again
+await a.update()
+```
+
+A deferred batch is not shifted, applied or partially accepted, and the room stops collecting new remote batches. Work admitted earlier can finish, and local appends, replay used to restore ordering, and legacy migration continue: they are not charged to the hook. A batch is admitted or deferred whole, so a batch larger than the usual burst must be handled by the caller's policy, for example admit one and carry the debt.
+
+Admission reopens only through `db.update()`: `db.updated()` is a wait, not a grant, and automatic wakes do not retry. Fast-forward discovery and landing keep working while deferred, so a permanently denying hook leaves the room catching up only by fast-forward; with no eligible trusted head it stays behind, which is expected. The hook must return a boolean synchronously: any other result, including a promise, goes through the usual handler error path instead of being treated as a grant.
 
 ### Fast-forward
 

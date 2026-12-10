@@ -1148,6 +1148,110 @@ test('every candidate runs, the best two hanging do not hold a third up', async 
   auto.writers.fastForward = null
 })
 
+test('a deferred batch is covered by a fast-forward and never applied', async function (t) {
+  t.timeout(60000)
+
+  const applied = []
+  const offers = []
+  let armed = false
+
+  const auto1 = await create(t)
+  const auto2 = await create(t, auto1.key, {
+    onblock(roomKey, writerKey, firstSeq, count) {
+      offers.push({ roomKey, writerKey, firstSeq, count })
+      return !armed
+    },
+    apply(nodes, view, host) {
+      for (const node of nodes) applied.push(b4a.toString(node.key, 'hex') + '.' + node.length)
+      return apply(nodes, view, host)
+    }
+  })
+  const auto3 = await create(t, auto1.key)
+
+  await auto1.append(encode({ addWriter: auto2.local.id }))
+  await auto1.append(encode({ addWriter: auto3.local.id }))
+  await replicateAndSync(auto1, auto2, auto3)
+  t.ok(auto2.writable && auto3.writable, 'both joiners are writers')
+
+  offers.length = 0
+  const before = await dump(auto2)
+  const firstSeq = auto1.local.length
+  const denied = new Set(
+    [1, 2, 3].map((i) => b4a.toString(auto1.local.key, 'hex') + '.' + (firstSeq + i))
+  )
+
+  // auto3 applies the deferred batch first, so its head covers it
+  const done13 = replicate(auto1, auto3)
+
+  const done12 = replicate(auto1, auto2)
+  t.teardown(done12)
+
+  armed = true
+  await auto1.append([
+    encode({ msg: 'deferred-1' }),
+    encode({ msg: 'deferred-2' }),
+    encode({ msg: 'deferred-3' })
+  ])
+
+  await waitFor(() => offers.length > 0).catch(() => {})
+  t.ok(offers.length > 0, 'the batch was offered')
+  if (offers.length === 0) return
+  await auto2.updated()
+  t.is(await dump(auto2), before, 'the batch is parked, not applied')
+  t.is(offers.length, 1, 'the batch was offered once')
+
+  await waitFor(async () => {
+    const info = await auto3.system.get(auto1.local.key)
+    return info !== null && info.length === auto1.local.length
+  }).catch(() => {})
+  const covered = await auto3.system.get(auto1.local.key)
+  t.is(covered && covered.length, auto1.local.length, 'auto3 applied the deferred batch')
+  await done13()
+
+  // auto3 is now far enough ahead, and a head we have not tracked while parked
+  for (let i = 0; i < 20; i++) await auto3.append(encode({ msg: 'ahead-' + i }))
+
+  const landed = new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), 10_000)
+    auto2.once('move-to', (to) => {
+      clearTimeout(timer)
+      resolve(to)
+    })
+  })
+
+  const done23 = replicate(auto2, auto3)
+  t.teardown(done23)
+  await auto2.wakeup({ key: auto3.local.key, length: auto3.local.length })
+
+  const block = await auto3.local.get(auto3.local.length - 1)
+  const { views } = encoding.decodeOplog(block)
+
+  const to = await landed
+  t.ok(to, 'a normal fast-forward landed while the room was parked')
+  t.ok(to && b4a.equals(to.key, views.system.key), 'it landed on the newly tracked head')
+
+  applied.length = 0
+  armed = false
+  const retryOffers = offers.length
+  await auto2.update()
+
+  t.absent(
+    applied.find((ref) => denied.has(ref)),
+    'the covered batch was not applied, even after an explicit retry'
+  )
+  t.is(
+    offers.slice(retryOffers).filter((o) => b4a.equals(o.writerKey, auto1.local.key)).length,
+    0,
+    'the covered batch was not offered again'
+  )
+
+  // the landing left sparse views, keep a stream open while they read back
+  const connected = replicate(auto1, auto2, auto3)
+  t.teardown(connected)
+  await sync(auto1, auto2, auto3)
+  t.ok(await same(auto1, auto2, auto3), 'all peers converge')
+})
+
 async function appliedFrom(auto, writer) {
   const prefix = b4a.toString(writer.local.key, 'hex') + '.'
   const lengths = new Set()
