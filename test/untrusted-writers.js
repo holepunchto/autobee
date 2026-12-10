@@ -2,7 +2,16 @@ const test = require('brittle')
 const crypto = require('hypercore-crypto')
 const ID = require('hypercore-id-encoding')
 const b4a = require('b4a')
-const { create, replicate, replicateAndSync, sync, same, encode } = require('./helpers')
+const {
+  create,
+  replicate,
+  replicateAndSync,
+  sync,
+  same,
+  encode,
+  waitFor,
+  moveTo
+} = require('./helpers')
 
 function randomWriters(n) {
   const keys = []
@@ -107,4 +116,617 @@ test('untrusted-writers - a stalled mirror fast-forwards once the admin moves on
   t.ok(await same(admin, mirror), 'the mirror converged on the admin')
 
   await done()
+})
+
+test('untrusted-writers - clear discards trust answers from the old view', async function (t) {
+  const TrustedPeers = require('../lib/trusted.js')
+  const key = crypto.keyPair().publicKey
+  const reference = { length: 1 }
+  const answers = []
+  const heads = []
+
+  const trusted = new TrustedPeers(
+    {
+      key: crypto.keyPair().publicKey,
+      system: { isGenesis: () => false, indexers: null }
+    },
+    {
+      isTrusted: () => new Promise((resolve) => answers.push(resolve)),
+      mostRecentTrusted: () => new Promise((resolve) => heads.push(resolve))
+    }
+  )
+
+  // two callers join the first lookup, then the view they were read against goes
+  const first = trusted.isTrusted(key, reference)
+  await waitFor(() => answers.length === 1)
+  const joined = trusted.isTrusted(key, reference)
+  t.is(answers.length, 1, 'the second caller joined the pending lookup')
+
+  trusted.clear()
+
+  // a concurrent caller must start its own lookup, not join the stale one
+  const second = trusted.isTrusted(key, reference)
+  await waitFor(() => answers.length === 2)
+
+  answers[0](true)
+  t.is(await first, false, 'the old-view answer is not trusted')
+  t.is(await joined, false, 'the caller that joined the old lookup is not trusted')
+  t.absent(trusted.trusted.get(b4a.toHex(key)), 'it did not repopulate the cache')
+
+  answers[1](false)
+  t.is(await second, false, 'the new lookup decides independently')
+  t.absent(trusted.trusted.get(b4a.toHex(key)), 'the stale lookup left no cached trust')
+
+  // a signed head read before the view changed is obsolete too
+  const signed = trusted.mostRecentTrusted(null, reference)
+  await waitFor(() => heads.length === 1)
+  trusted.clear()
+  heads[0]({ key, length: 3 })
+  t.is(await signed, null, 'the obsolete signed head is dropped')
+
+  // while undo restores the view, no decision is admitted at all
+  trusted.pause()
+  trusted.hooks.isTrusted = () => Promise.resolve(true)
+  t.is(await trusted.isTrusted(key, reference), false, 'the pre-restore interval admits nothing')
+  t.is(await trusted.mostRecentTrusted(null, reference), null, 'and reports no trusted head')
+  t.absent(trusted.trusted.get(b4a.toHex(key)), 'nothing is cached before the view is restored')
+
+  // a pinned key is not a view decision and survives the invalidation
+  trusted.pin(key)
+  t.is(await trusted.isTrusted(key, reference), true, 'pinned trust is preserved')
+
+  trusted.resume()
+  trusted.hooks.isTrusted = () => Promise.resolve(true)
+  const restoredKey = crypto.keyPair().publicKey
+  t.is(await trusted.isTrusted(restoredKey, reference), true, 'the restored view decides again')
+
+  // genesis and indexer trust are decisions about the old view too
+  const intrinsic = new TrustedPeers(
+    {
+      key,
+      system: { isGenesis: () => true, indexers: [{ key }] }
+    },
+    {}
+  )
+
+  intrinsic.pause()
+  t.is(await intrinsic.isTrusted(key, reference), false, 'the restore admits only pins')
+  intrinsic.resume()
+  t.is(await intrinsic.isTrusted(key, reference), true, 'the restored view uses them again')
+})
+
+test('untrusted-writers - a rejected trust hook stays observable', async function (t) {
+  const TrustedPeers = require('../lib/trusted.js')
+  const key = crypto.keyPair().publicKey
+  const reference = { length: 1 }
+  const lookups = []
+
+  const trusted = new TrustedPeers(
+    {
+      key: crypto.keyPair().publicKey,
+      system: { isGenesis: () => false, indexers: null }
+    },
+    {
+      isTrusted: () =>
+        new Promise((resolve, reject) => {
+          lookups.push({ resolve, reject })
+        })
+    }
+  )
+
+  const first = trusted.isTrusted(key, reference)
+  await waitFor(() => lookups.length === 1)
+
+  trusted.clear()
+
+  const second = trusted.isTrusted(key, reference)
+  await waitFor(() => lookups.length === 2)
+
+  lookups[0].reject(new Error('refused'))
+  await t.exception(first, /refused/, 'the hook rejection is observable')
+
+  // the old lookup's cleanup must leave the current one in place
+  const third = trusted.isTrusted(key, reference)
+  t.is(lookups.length, 2, 'the later caller joined the current lookup')
+
+  lookups[1].resolve(true)
+  t.is(await second, true, 'the current lookup is still there')
+  t.is(await third, true, 'and its answer reaches every caller')
+})
+
+test('untrusted-writers - a lookup belongs to the epoch that registered it', async function (t) {
+  const TrustedPeers = require('../lib/trusted.js')
+  const key = crypto.keyPair().publicKey
+  const reference = { length: 1 }
+  const hex = b4a.toHex(key)
+
+  const auto = {
+    key: crypto.keyPair().publicKey,
+    system: { isGenesis: () => false, indexers: null }
+  }
+
+  // a hook that clears synchronously cannot register its lookup in the new epoch
+  let release = null
+  let calls = 0
+  const sync = new TrustedPeers(auto, {
+    isTrusted() {
+      calls++
+      if (calls === 1) {
+        sync.clear()
+        return new Promise((resolve) => (release = resolve))
+      }
+      return true
+    }
+  })
+
+  const first = sync.isTrusted(key, reference)
+  await waitFor(() => release !== null)
+
+  const second = sync.isTrusted(key, reference)
+  t.is(calls, 2, 'the invalidated lookup was not registered in the new epoch')
+
+  release(true)
+  t.is(await first, false, 'the pre-clear lookup is not trusted')
+  t.is(await second, true, 'the new lookup decides independently')
+
+  // the same promise reused by a later epoch is owned by the newer lookup
+  let sharedRelease = null
+  const shared = new Promise((resolve) => (sharedRelease = resolve))
+  const reused = new TrustedPeers(auto, { isTrusted: () => shared })
+
+  const sharedFirst = reused.isTrusted(key, reference)
+  await waitFor(() => reused.pending.get(hex) === shared)
+
+  const oldMap = reused.pending
+  let oldDeletes = 0
+  oldMap.delete = (k) => {
+    oldDeletes++
+    return Map.prototype.delete.call(oldMap, k)
+  }
+
+  reused.clear()
+
+  const newMap = reused.pending
+  let newDeletes = 0
+  newMap.delete = (k) => {
+    newDeletes++
+    return Map.prototype.delete.call(newMap, k)
+  }
+
+  const sharedSecond = reused.isTrusted(key, reference)
+  t.is(reused.pending.get(hex), shared, 'the new epoch registered the same promise')
+
+  sharedRelease(true)
+  t.is(await sharedFirst, false, 'the old promise answers the old epoch with false')
+  t.is(await sharedSecond, true, 'the new epoch gets its answer')
+  t.is(oldDeletes, 1, 'the old lookup cleaned up only its own map')
+  t.is(newDeletes, 1, 'the new lookup cleaned up its own map')
+})
+
+test('untrusted-writers - a fresh author trust answer survives the head lookup undo', async function (t) {
+  const TrustedPeers = require('../lib/trusted.js')
+  const { Writer } = require('../lib/writers.js')
+  const headKey = crypto.keyPair().publicKey
+  const authorKey = crypto.keyPair().publicKey
+  const oldView = { name: 'old' }
+  const newView = { name: 'new' }
+  const seen = []
+  let release = null
+
+  const auto = {
+    key: crypto.keyPair().publicKey,
+    system: { isGenesis: () => false, indexers: null },
+    _workingView: { view: oldView }
+  }
+
+  auto.trusted = new TrustedPeers(auto, {
+    isTrusted(key, reference) {
+      if (b4a.equals(key, headKey)) return new Promise((resolve) => (release = resolve))
+      seen.push(reference)
+      return true
+    }
+  })
+
+  const hinted = []
+  const writers = {
+    auto,
+    refFastForward(key) {
+      const ff = {
+        key,
+        length: 0,
+        hint(length) {
+          this.length = length
+        }
+      }
+      hinted.push(ff)
+      return ff
+    },
+    unrefFastForward() {}
+  }
+
+  const writer = new Writer(writers, authorKey, b4a.toHex(authorKey))
+  writer.latest = { views: { flushes: 1 }, trusted: [{ key: headKey, length: 2 }] }
+  writer.latestLength = 2
+
+  const update = writer._updateFastForward()
+  await waitFor(() => release !== null)
+
+  // the undo restores a view that trusts the author, not the stamped head
+  auto._workingView.view = newView
+  auto.trusted.clear()
+  release(false)
+  await update
+
+  t.alike(seen, [newView], 'the author lookup started against the restored view')
+  t.is(hinted.length, 1, 'the fresh author answer authorized the head')
+  if (hinted.length === 1) {
+    t.is(hinted[0].key, headKey, 'the candidate follows the stamped head')
+    t.is(hinted[0].length, 2, 'at its stamped length')
+  }
+})
+
+test('untrusted-writers - a trust retry reads the restored view', async function (t) {
+  const TrustedPeers = require('../lib/trusted.js')
+  const { Writer } = require('../lib/writers.js')
+  const key = crypto.keyPair().publicKey
+  const oldView = { name: 'old' }
+  const newView = { name: 'new' }
+  const seen = []
+  let first = true
+
+  const auto = {
+    key: crypto.keyPair().publicKey,
+    system: { isGenesis: () => false, indexers: null },
+    _workingView: { view: oldView },
+    openViewAt() {
+      return { view: { name: 'opened' }, close: () => Promise.resolve() }
+    }
+  }
+
+  const trusted = new TrustedPeers(auto, {
+    isTrusted() {
+      if (first) {
+        first = false
+        auto._workingView.view = newView
+        trusted.clear()
+      }
+
+      return false
+    },
+    mostRecentTrusted(view, reference) {
+      seen.push(reference)
+      return null
+    }
+  })
+
+  auto.trusted = trusted
+
+  const writer = new Writer({ auto }, key, b4a.toHex(key))
+
+  writer.latest = { views: { flushes: 1 }, trusted: null }
+  writer.latestLength = 2
+
+  await writer._updateFastForward()
+
+  t.alike(seen, [newView], 'the retry read the restored view')
+})
+
+test('untrusted-writers - a cached local answer from before the restore is discarded', async function (t) {
+  const Autobee = require('../index.js')
+  const TrustedPeers = require('../lib/trusted.js')
+  const key = crypto.keyPair().publicKey
+  const oldView = { name: 'old' }
+  const restoredView = { name: 'restored' }
+
+  const trusted = new TrustedPeers(
+    {
+      key: crypto.keyPair().publicKey,
+      system: { isGenesis: () => false, indexers: null }
+    },
+    {}
+  )
+
+  const ctx = {
+    trusted,
+    local: { key },
+    _workingView: { view: oldView }
+  }
+
+  // warm the positive answer against the view the consumer is about to leave
+  t.is(await trusted.isTrusted(key, oldView), true, 'the old view trusts the local writer')
+
+  const local = Autobee.prototype.isLocalTrusted.call(ctx)
+
+  // a completed restore: the working view swaps and trust resumes before the answer lands
+  trusted.pause()
+  t.absent(trusted.trusted.get(b4a.toString(key, 'hex')), 'the undo dropped the cached positive')
+  ctx._workingView.view = restoredView
+  trusted.resume()
+
+  t.is(ctx._workingView.view, restoredView, 'the working view was swapped')
+  t.not(ctx._workingView.view, oldView, 'the old view is gone')
+  t.is(trusted.paused, false, 'trust resumed on the restored view')
+  t.is(await local, false, 'a cached pre-swap answer does not decide')
+
+  // an explicit pin is not a view decision
+  trusted.pin(key)
+  t.is(
+    await Autobee.prototype.isLocalTrusted.call(ctx),
+    true,
+    'a pinned local writer stays trusted'
+  )
+})
+
+test('untrusted-writers - an undo restores the view before trust resumes', async function (t) {
+  const topo = require('../lib/topo.js')
+  const auto = await create(t)
+
+  await auto.append(encode({ message: 'undo me' }))
+
+  let atResume = null
+  if (auto.trusted.resume) {
+    const resume = auto.trusted.resume.bind(auto.trusted)
+    auto.trusted.resume = () => {
+      atResume = auto._workingBee.head().length
+      resume()
+    }
+  }
+
+  let updates = 0
+  const onupdate = () => updates++
+  auto._workingBee.on('update', onupdate)
+  t.teardown(() => auto._workingBee.off('update', onupdate))
+
+  const sort = topo.sort
+  topo.sort = () => ({ undo: { length: 0, key: null }, view: null, tip: [] })
+  t.teardown(() => {
+    topo.sort = sort
+  })
+
+  try {
+    await auto._processBatch([
+      { key: auto.local.key, length: auto.local.length, hash: null, links: [] }
+    ])
+  } finally {
+    topo.sort = sort
+  }
+
+  t.is(auto._workingBee.head().length, 0, 'the working view is restored')
+  t.is(atResume, 0, 'trust resumed only after the working view moved')
+  t.is(auto.trusted.paused, false, 'trust resumed after the move')
+  t.is(updates, 1, 'the empty root moved once')
+})
+
+test('untrusted-writers - a landing replaces the view for unresolved answers', async function (t) {
+  const admin = await create(t)
+  await admin.append(encode({ value: 'landing' }))
+
+  const candidate = crypto.keyPair().publicKey
+  const settled = crypto.keyPair().publicKey
+  const pinned = crypto.keyPair().publicKey
+
+  let release = null
+  let started = null
+  const lookupStarted = new Promise((resolve) => (started = resolve))
+
+  const mirror = await create(t, admin.key, {
+    isTrusted(key) {
+      if (b4a.equals(key, settled)) return true
+      if (b4a.equals(key, candidate)) {
+        started()
+        return new Promise((resolve) => (release = resolve))
+      }
+      return false
+    }
+  })
+
+  t.teardown(replicate(admin, mirror))
+
+  // a positive settled before the landing keeps the README cache contract
+  const oldView = mirror._workingView.view
+  t.is(
+    await mirror.trusted.isTrusted(settled, oldView),
+    true,
+    'the old view trusts the settled key'
+  )
+  mirror.trusted.pin(pinned)
+
+  const epoch = mirror.trusted.epoch
+  const pending = mirror.trusted.isTrusted(candidate, oldView)
+  await lookupStarted
+
+  // the actual landing replaces the working view
+  await moveTo(mirror, { key: admin.local.key, length: admin.local.length })
+
+  t.is(mirror.trusted.paused, false, 'trust resumed after the landing')
+  t.is(mirror.trusted.epoch, epoch + 1, 'the landing advanced the epoch')
+
+  release(true)
+  t.is(await pending, false, 'the old-view answer cannot authorize')
+  t.absent(mirror.trusted.trusted.get(b4a.toHex(candidate)), 'and does not repopulate the cache')
+
+  mirror.trusted.hooks.isTrusted = (key) => b4a.equals(key, candidate)
+  t.is(
+    await mirror.trusted.isTrusted(candidate, mirror._workingView.view),
+    true,
+    'a fresh answer decides on the replaced view'
+  )
+  t.is(
+    await mirror.trusted.isTrusted(settled, mirror._workingView.view),
+    true,
+    'the settled positive survives the ordinary landing'
+  )
+  t.is(
+    await mirror.trusted.isTrusted(pinned, mirror._workingView.view),
+    true,
+    'pinned trust survives the landing'
+  )
+})
+
+test('untrusted-writers - a deferred tip decides again after a restore', async function (t) {
+  const TrustedPeers = require('../lib/trusted.js')
+  const encoding = require('../lib/encoding.js')
+  const { ActiveWriters, Writer } = require('../lib/writers.js')
+
+  const headKey = crypto.keyPair().publicKey
+  const deniedHead = crypto.keyPair().publicKey
+  const lateHead = crypto.keyPair().publicKey
+  const oldView = { name: 'old' }
+  const restoredView = { name: 'restored' }
+  const lateView = { name: 'late' }
+  const lookups = []
+  let trustedHead = null
+  let blockedHead = null
+  let releaseLookup = null
+
+  const auto = {
+    key: crypto.keyPair().publicKey,
+    system: { isGenesis: () => false, indexers: null, flushes: 0 },
+    _workingView: { view: oldView },
+    bumpSoon() {},
+    openViewAt: () => ({ view: { name: 'opened' }, close: () => Promise.resolve() })
+  }
+
+  auto.trusted = new TrustedPeers(auto, {
+    isTrusted(key, reference) {
+      lookups.push(reference)
+
+      if (blockedHead !== null && b4a.equals(key, blockedHead)) {
+        blockedHead = null
+        return new Promise((resolve) => (releaseLookup = resolve))
+      }
+
+      return trustedHead !== null && b4a.equals(key, trustedHead)
+    }
+  })
+
+  const writers = Object.create(ActiveWriters.prototype)
+  const hints = []
+  writers.auto = auto
+  writers.active = new Map()
+  writers.pending = []
+  writers.fastForwards = new Map()
+  writers.moving = null
+  writers.updateLocalState = () => Promise.resolve()
+  writers.refFastForward = (key) => {
+    const ff = {
+      key,
+      length: 0,
+      hint(length) {
+        this.length = length
+      }
+    }
+    hints.push(ff)
+    return ff
+  }
+  writers.unrefFastForward = () => {}
+
+  let fetches = 0
+
+  function addWriter(authorKey, stampedKey, decode = false) {
+    const block = encoding.encodeOplog({
+      version: 4,
+      timestamp: 1,
+      links: [],
+      batch: null,
+      views: { flushes: 1, system: { key: authorKey, start: 0, length: 2 }, view: null },
+      trusted: [{ key: stampedKey, length: 2 }],
+      witness: null,
+      approvals: null,
+      optimistic: false,
+      value: null,
+      hash: null,
+      weightHint: 0,
+      drift: 0
+    })
+
+    const w = new Writer(writers, authorKey, b4a.toHex(authorKey))
+    w.latestRequested = 2
+    w.core = {
+      key: authorKey,
+      length: 2,
+      setActive() {},
+      get: () => {
+        fetches++
+        return Promise.resolve(block)
+      }
+    }
+
+    if (decode) {
+      w.latest = encoding.decodeOplog(block)
+      w.latestLength = 2
+    }
+
+    writers.active.set(w.id, w)
+    return w
+  }
+
+  const granted = addWriter(crypto.keyPair().publicKey, headKey)
+  const denied = addWriter(crypto.keyPair().publicKey, deniedHead)
+
+  // the view is being restored: no trust decision may advance a writer yet
+  auto.trusted.pause()
+  await Promise.all([granted._fetchLatestBackground(2), denied._fetchLatestBackground(2)])
+
+  t.is(hints.length, 0, 'nothing advances while the view is restored')
+  t.is(granted.latestLength, 2, 'the granted tip is already decoded')
+  t.is(denied.latestLength, 2, 'the denied tip is already decoded')
+
+  // the restored view trusts only one of the stamped heads
+  auto._workingView.view = restoredView
+  trustedHead = headKey
+  auto.trusted.resume()
+
+  await writers.moved()
+
+  await waitFor(() => hints.length === 1)
+  await waitFor(() => lookups.length === 3)
+
+  t.alike(lookups, [restoredView, restoredView, restoredView], 'only the affected tips retried')
+  t.ok(b4a.equals(hints[0].key, headKey), 'the granted writer follows its stamped head')
+  t.is(hints[0].length, 2, 'at its stamped length')
+  t.is(granted.fastForward, hints[0], 'the granted writer owns the candidate')
+  t.is(denied.fastForward, null, 'a restored view that still denies grants nothing')
+  t.is(fetches, 2, 'the retry reused both decoded tips, no refetch or append')
+  t.is(denied.deferred, false, 'a stable denial is cleared')
+
+  // a moved retry can itself be invalidated by a later restore that finishes
+  // after its move walked the writers: it must decide again from the decoded
+  // tip instead of waiting for a tick that may never come
+  const late = addWriter(crypto.keyPair().publicKey, lateHead, true)
+  blockedHead = lateHead
+  late.deferred = true
+
+  await writers.moved()
+
+  t.is(lookups.length, 4, 'the marked tip was retried by the move')
+  t.ok(releaseLookup !== null, 'its lookup is in flight')
+
+  // the restore completes and its move walks the writers while the retry is out
+  auto.trusted.pause()
+  auto._workingView.view = lateView
+  trustedHead = lateHead
+  auto.trusted.resume()
+  await writers.moved()
+
+  t.is(lookups.length, 4, 'the move has nothing to retry behind the in-flight lookup')
+
+  // the stale answer lands after that move: it cannot decide, and retries now
+  releaseLookup(true)
+
+  await waitFor(() => hints.length === 2)
+
+  t.alike(lookups.slice(3), [restoredView, lateView, lateView], 'the stale answer retried')
+  t.ok(b4a.equals(hints[1].key, lateHead), 'the late writer follows its stamped head')
+  t.is(late.fastForward, hints[1], 'from the tip already decoded')
+  t.is(fetches, 2, 'no refetch for the late retry')
+
+  // settled results are final: a move has nothing left to retry
+  await writers.moved()
+
+  t.is(granted.deferred, false, 'a granted tip is settled')
+  t.is(denied.deferred, false, 'a stable denial is settled')
+  t.is(late.deferred, false, 'an invalidated retry settles on the restored view')
+  t.is(lookups.length, 6, 'settled tips are not retried')
+  t.is(hints.length, 2, 'and cannot grant later')
 })
