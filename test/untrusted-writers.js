@@ -868,6 +868,63 @@ test('untrusted-writers - cap-refused admissions are bounded and coalesced', asy
   t.is(c.announcedLength, 2, 'and kept its length')
 })
 
+test('untrusted-writers - a full budget evicts the least recently hinted idle admission', async function (t) {
+  const [stalled, renewed, idle, fresh] = randomWriters(4)
+  const hex = b4a.toHex
+
+  const auto = await create(t, { isTrusted: () => false })
+  await auto.append(encode({ init: true }))
+  await auto.update()
+
+  auto.writers.maxUntrustedWriters = 0
+  auto.writers.maxAdmissions = 3
+
+  let release = null
+  let started = null
+  const lookupStarted = new Promise((resolve) => (started = resolve))
+
+  auto.trusted.hooks.isTrusted = (key) => {
+    if (!b4a.equals(key, stalled)) return false
+    started()
+    return new Promise((resolve) => (release = resolve))
+  }
+
+  // the oldest record is an outstanding lookup, so it is not idle
+  auto.writers.wakeup(stalled, 1)
+  await lookupStarted
+
+  // a paused view leaves its hints idle instead of asking
+  auto.trusted.pause()
+  auto.writers.wakeup(renewed, 5)
+  auto.writers.wakeup(idle, 2)
+
+  t.is(auto.writers.admissions.size, 3, 'the budget is full')
+
+  // a repeat at a smaller length keeps the record and its greatest length,
+  // but makes it the most recently hinted one
+  auto.writers.wakeup(renewed, 1)
+  auto.writers.wakeup(fresh, 4)
+
+  const admissions = auto.writers.admissions
+  const renewedRecord = admissions.get(hex(renewed))
+  const freshRecord = admissions.get(hex(fresh))
+
+  t.ok(admissions.has(hex(stalled)), 'the outstanding lookup kept its slot')
+  t.ok(admissions.has(hex(renewed)), 'the repeated hint kept its slot')
+  t.absent(admissions.has(hex(idle)), 'the least recently hinted idle record was evicted')
+  t.ok(admissions.has(hex(fresh)), 'the new hint took the freed slot')
+  t.is(admissions.size, 3, 'the budget still bounds the held hints')
+  t.is(renewedRecord && renewedRecord.length, 5, 'the repeated hint kept the greatest length')
+  t.is(freshRecord && freshRecord.length, 4, 'the new hint kept its length')
+
+  // the stalled answer lands on the view its record was asked against before
+  release(false)
+  await t.execution(
+    waitFor(() => admissions.get(hex(stalled)).inflight === false),
+    'the stalled lookup settled'
+  )
+})
+
 test('untrusted-writers - a pinned hint is not stranded behind stalled admissions', async function (t) {
   const [blocked, alsoBlocked, pinned, idle] = randomWriters(4)
 
