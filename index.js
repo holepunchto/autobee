@@ -1725,8 +1725,8 @@ module.exports = class Autobee extends ReadyResource {
     const from = this.system.bee.head()
     const to = head
 
-    // a landing replaces the view: pending answers belong to the old one, while
-    // settled positives and pins still stand (README's cache contract)
+    // a landing replaces the view: while paused only pinned keys grant trust,
+    // settled positives are kept by keepCached to serve again after resume
     this.trusted.pause({ keepCached: true })
 
     try {

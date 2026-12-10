@@ -769,6 +769,162 @@ test('an explicit move lands past a fast-forward stuck in flight, and cancels it
   auto2.writers.unrefFastForward(stuck)
 })
 
+test('a newer head does not mask an in-flight run the move caught up', async function (t) {
+  const auto = await create(t, { isTrusted: () => true })
+  const flushes = auto.system.flushes
+
+  let caughtUpCancelled = false
+  let aheadCancelled = false
+  let unchangedRestarted = false
+
+  // heads advertised past the move after the runs started: each run still
+  // compares the flushes it snapshotted
+  const older = { op: { views: { flushes } } }
+  const newer = { op: { views: { flushes: flushes + 16 } } }
+
+  auto.writers.fastForwards.set('caught-up', {
+    head: newer,
+    inflating: { head: older, flushes },
+    inflated: null,
+    cancel() {
+      caughtUpCancelled = true
+    },
+    inflateBackground() {}
+  })
+
+  auto.writers.fastForwards.set('still-ahead', {
+    head: newer,
+    inflating: { head: newer, flushes: flushes + 1 },
+    inflated: null,
+    cancel() {
+      aheadCancelled = true
+    },
+    inflateBackground() {}
+  })
+
+  // the same head the run already had, not a newer one
+  auto.writers.fastForwards.set('unchanged', {
+    head: older,
+    inflating: { head: older, flushes },
+    inflated: null,
+    cancel() {},
+    inflateBackground() {
+      unchangedRestarted = true
+    }
+  })
+
+  await auto.writers.moved()
+
+  t.ok(caughtUpCancelled, 'the run the move caught up was cancelled')
+  t.absent(aheadCancelled, 'the run still ahead was left alone')
+  t.absent(unchangedRestarted, 'the head the move caught up unchanged is not started again')
+
+  auto.writers.fastForwards.clear()
+  auto.writers.fastForward = null
+})
+
+test('a queued move holds back the retry after a move caught a run up', async function (t) {
+  const auto = await create(t, { isTrusted: () => true })
+  const flushes = auto.system.flushes
+
+  let restarted = false
+
+  const older = { op: { views: { flushes } } }
+  const newer = { op: { views: { flushes: flushes + 16 } } }
+
+  auto.writers.fastForwards.set('caught-up', {
+    head: newer,
+    inflating: { head: older, flushes },
+    inflated: null,
+    cancel() {},
+    inflateBackground() {
+      restarted = true
+    }
+  })
+
+  // moveTo() records the head for the drain, which has not run yet
+  auto._moveTo = { key: b4a.alloc(32, 3), length: 1 }
+
+  try {
+    await auto.writers.moved()
+  } finally {
+    auto._moveTo = null
+  }
+
+  t.absent(restarted, 'the queued move is the only fast-forward that runs')
+
+  auto.writers.fastForwards.clear()
+  auto.writers.fastForward = null
+})
+
+test('a newer head that joined the run a move caught up gets its own attempt', async function (t) {
+  const auto1 = await create(t)
+  for (let i = 0; i < 4; i++) await auto1.append(encode({ value: 'a' + i }))
+
+  // nobody is trusted, so no candidate is discovered on its own: only the heads
+  // this test hands over ever run
+  const auto2 = await create(t, auto1.key, { isTrusted: () => false })
+  const done = replicate(auto1, auto2)
+  await sync(auto1, auto2)
+
+  // nobody serves these systems either, so every run here stays in flight
+  const unserved = b4a.alloc(32, 1)
+  const behind = b4a.alloc(32, 2)
+
+  const base = auto2.system.flushes
+  const runFlushes = base + 16
+  const newerFlushes = runFlushes + 16
+
+  const head = (key, flushes) => ({
+    key,
+    length: 10,
+    op: {
+      views: {
+        flushes,
+        system: { key, start: 0, length: 10 },
+        view: { key, start: 0, length: 10 }
+      }
+    }
+  })
+
+  const ff = auto2.writers.refFastForward(unserved)
+  ff.head = head(unserved, runFlushes)
+
+  const run = ff.inflate()
+  t.is(ff.inflating.flushes, runFlushes, 'the head a gap ahead is in flight')
+
+  // the newer head is advertised while that run is already a gap ahead: it
+  // joins it rather than starting its own
+  ff.head = head(unserved, newerFlushes)
+  const joined = ff.inflate()
+  t.is(joined, run, 'the newer head joined the run in flight')
+
+  // an old head is caught up by the same move
+  const old = auto2.writers.refFastForward(behind)
+  old.head = head(behind, 0)
+  const stale = old.inflate({ force: true, rewind: true })
+  t.is(old.inflating.flushes, 0, 'an old head is in flight as well')
+
+  // the local apply moves past the run's head, the undo leaves it caught up
+  while (auto2.system.flushes < runFlushes) {
+    await auto1.append(encode({ value: 'b' + auto2.system.flushes }))
+    await sync(auto1, auto2)
+  }
+
+  await auto2.writers.moved()
+
+  t.absent(await run, 'the run the move caught up gives nothing')
+  t.absent(await stale, 'nor does the old one')
+  t.ok(ff.inflating !== null, 'the newer head got its own attempt')
+  t.is(ff.inflating && ff.inflating.flushes, newerFlushes, 'at the newer head')
+  t.is(old.inflating, null, 'the old head is not started again')
+
+  auto2.writers.unrefFastForward(ff)
+  auto2.writers.unrefFastForward(old)
+
+  await done()
+})
+
 // the head in hand, then the dance onto it, the way a writer vouching for it would
 async function inflate(auto, head, opts) {
   const ff = auto.writers.refFastForward(head.key)
