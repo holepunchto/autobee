@@ -1270,6 +1270,7 @@ test('a saved local write replays its dependency chain after a landing while par
   t.timeout(60000)
 
   const offers = []
+  const applied = []
   let allow = true
 
   const auto1 = await create(t)
@@ -1277,28 +1278,35 @@ test('a saved local write replays its dependency chain after a landing while par
     onblock(roomKey, writerKey, firstSeq, count) {
       offers.push({ roomKey, writerKey, firstSeq, count })
       return allow
+    },
+    apply(nodes, view, host) {
+      applied.push(nodes.map((node) => b4a.toString(node.key, 'hex') + '.' + node.length))
+      return apply(nodes, view, host)
     }
   })
   const auto3 = await create(t, auto1.key)
   const auto4 = await create(t, auto1.key)
 
   await auto1.append(encode({ addWriter: auto2.local.id }))
-  await auto1.append(encode({ addWriter: auto3.local.id }))
   await auto1.append(encode({ addWriter: auto4.local.id }))
   await replicateAndSync(auto1, auto2, auto3, auto4)
-  t.ok(auto2.writable && auto3.writable && auto4.writable, 'all joiners are writers')
+  t.ok(auto2.writable && auto4.writable, 'the joiners are writers')
+  t.absent(auto3.writable, 'the middle writer is not admitted yet')
 
-  // a multi-block remote append the room applies before it parks
+  // one multi-block remote append the room applies before it parks, which also
+  // admits the middle writer: a landing that drops it drops the admission too
   const linkedFrom = auto1.local.length
   await auto1.append([
     encode({ msg: 'linked-1' }),
-    encode({ msg: 'linked-2' }),
+    encode({ addWriter: auto3.local.id }),
     encode({ msg: 'linked-3' })
   ])
   const linkedTo = auto1.local.length
+  t.is(linkedTo, linkedFrom + 3, 'the linked range is one three-block batch')
 
-  // the middle writer applies it and appends a batch that links it
+  // the middle writer applies it, which admits it, then links it from its own batch
   await replicateAndSync(auto1, auto3)
+  t.ok(auto3.writable, 'the linked range admitted the middle writer')
   await auto3.append(encode({ msg: 'middle' }))
   const middleTo = auto3.local.length
 
@@ -1344,16 +1352,18 @@ test('a saved local write replays its dependency chain after a landing while par
   const branchMiddle = await auto4.system.get(auto3.local.key)
   const branchLocal = await auto4.system.get(auto2.local.key)
   t.is(branchRemote.length, linkedFrom, 'the other branch never applied the linked range')
-  t.is(branchMiddle.length, 0, 'nor the middle batch')
-  t.is(branchLocal.length, 0, 'nor the saved write built on them')
+  t.absent(branchMiddle, 'nor admitted the middle writer')
+  t.is(branchLocal.length, 0, 'nor applied the saved write built on them')
 
   const done24 = replicate(auto2, auto4)
   t.teardown(done24)
 
   // the heads the landing installed, before anything can be replayed on top
   let landedHeads = null
+  let appliedAtLanding = 0
   auto2.once('move-to', () => {
     landedHeads = auto2.system.heads.slice()
+    appliedAtLanding = applied.length
   })
 
   const landed = await moveTo(auto2, { key: auto4.local.key, length: ahead })
@@ -1391,7 +1401,26 @@ test('a saved local write replays its dependency chain after a landing while par
   const deferred = await auto2.system.get(auto1.local.key)
   const restoredMiddle = await auto2.system.get(auto3.local.key)
   t.is(deferred.length, linkedTo, 'the deferred suffix stayed deferred while the chain replayed')
-  t.is(restoredMiddle.length, middleTo, 'the middle batch was restored behind the range it links')
+  t.is(
+    restoredMiddle && restoredMiddle.length,
+    middleTo,
+    'the middle batch was restored behind the range it links'
+  )
+
+  // the dropped range was restored whole, and the writer it admits was not let
+  // in before that admission came back through the system
+  const hexRoot = b4a.toString(auto1.local.key, 'hex')
+  const hexMiddle = b4a.toString(auto3.local.key, 'hex')
+  const replayed = applied.slice(appliedAtLanding)
+  const rootBatch = replayed.findIndex((batch) => batch.includes(hexRoot + '.' + (linkedFrom + 1)))
+  const middleBatch = replayed.findIndex((batch) => batch.includes(hexMiddle + '.' + middleTo))
+
+  t.alike(
+    replayed[rootBatch],
+    [1, 2, 3].map((i) => hexRoot + '.' + (linkedFrom + i)),
+    'the replayed range went in as one batch'
+  )
+  t.ok(middleBatch > rootBatch, 'the middle batch waited for the admission it depends on')
 
   // the suffix after the replayed range still needs its own grant
   allow = true
