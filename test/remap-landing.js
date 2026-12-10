@@ -904,7 +904,8 @@ test('remap scenarios - without recovery peers configured the remap fails and ff
   t.is(a.auto.system.flushes, b.auto.system.flushes)
   t.ok(await until(autos, () => a.auto._remapFailed), 'the landing tried again, the same way')
   t.absent(a.auto._remapper)
-  t.is(warnings.length, 2)
+  // said once per landing - how many landings it took to catch up is timing
+  t.is(warnings.length, a.auto.stats.fastForwards + 1, 'and not once per drain')
 
   // and a keeps up from there
   await rounds([b.auto, c.auto], 3, [a.auto])
