@@ -1,5 +1,6 @@
 const test = require('brittle')
 const b4a = require('b4a')
+const uncaughts = require('uncaughts')
 const {
   create,
   replicate,
@@ -591,6 +592,57 @@ test('batch - a non-boolean onblock result is an error, not a grant', async func
   t.ok(error && /boolean/.test(error.message), 'the error names the boolean contract')
   t.is(auto2.getLastError(), error, 'the error went through the usual handler path')
   t.is(applied.length, 0, 'nothing was admitted')
+})
+
+test('batch - a rejected async onblock result takes the error path, not the process', async function (t) {
+  const auto1 = await create(t)
+
+  let armed = false
+  const applied = []
+
+  const auto2 = await create(t, auto1.key, {
+    fastForward: false,
+    onblock() {
+      return armed ? Promise.reject(new Error('scheduler refused')) : true
+    },
+    apply(nodes, view, host) {
+      for (const node of nodes) applied.push(b4a.toString(node.key, 'hex') + '.' + node.length)
+      return apply(nodes, view, host)
+    }
+  })
+
+  await auto1.append(encode({ addWriter: auto2.local.id }))
+  await replicateAndSync(auto1, auto2)
+
+  applied.length = 0
+  armed = true
+
+  const escapes = []
+  const onEscape = (err) => escapes.push(err)
+  uncaughts.on(onEscape)
+  t.teardown(() => uncaughts.off(onEscape))
+
+  const done = replicate(auto1, auto2)
+  t.teardown(done)
+
+  const failed = new Promise((resolve) => auto2.once('error', resolve))
+
+  await auto1.append(encode({ msg: 'must-not-apply' }))
+  await auto2.wakeup({ key: auto1.local.key, length: auto1.local.length })
+
+  const error = await Promise.race([
+    failed,
+    new Promise((resolve) => setTimeout(resolve, 2000, null))
+  ])
+
+  // give the scheduler rejection a turn to surface if nothing observed it
+  await new Promise((resolve) => setTimeout(resolve, 200))
+
+  t.ok(error, 'the rejected result surfaced through the error path')
+  t.ok(error && /boolean/.test(error.message), 'the error names the boolean contract')
+  t.is(auto2.getLastError(), error, 'the error went through the usual handler path')
+  t.is(applied.length, 0, 'nothing was admitted')
+  t.is(escapes.length, 0, 'the scheduler rejection did not escape as an unhandled rejection')
 })
 
 test('batch - a deferred room converges after overlapping writers force a reorder', async function (t) {

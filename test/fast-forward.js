@@ -1229,8 +1229,22 @@ test('a deferred batch is covered by a fast-forward and never applied', async fu
   const to = await landed
   t.ok(to, 'a normal fast-forward landed while the room was parked')
   t.ok(to && b4a.equals(to.key, views.system.key), 'it landed on the newly tracked head')
+  t.absent(
+    applied.find((ref) => denied.has(ref)),
+    'apply never saw the covered batch during the landing'
+  )
 
-  applied.length = 0
+  // still parked: the landed system must reconcile the writers it covered
+  const writer = auto2.writers.get(auto1.local.key)
+  const coveredBySystem = await auto2.system.get(auto1.local.key)
+  await auto2.wakeup({ key: auto1.local.key, length: auto1.local.length })
+
+  t.is(auto2._deferred, true, 'the reconciliation drain stayed parked')
+  t.is(coveredBySystem.length, auto1.local.length, 'the landed system covered the batch')
+  t.is(writer.length, coveredBySystem.length, 'the parked drain moved the writer cursor')
+  t.absent(auto2._hasUnappliedWriters(), 'no covered writer looks unapplied after the landing')
+  t.ok(writer.isClosed, 'the covered writer was retired while parked')
+
   armed = false
   const retryOffers = offers.length
   await auto2.update()
