@@ -1266,6 +1266,153 @@ test('a deferred batch is covered by a fast-forward and never applied', async fu
   t.ok(await same(auto1, auto2, auto3), 'all peers converge')
 })
 
+test('a saved local write replays its dependency chain after a landing while parked', async function (t) {
+  t.timeout(60000)
+
+  const offers = []
+  let allow = true
+
+  const auto1 = await create(t)
+  const auto2 = await create(t, auto1.key, {
+    onblock(roomKey, writerKey, firstSeq, count) {
+      offers.push({ roomKey, writerKey, firstSeq, count })
+      return allow
+    }
+  })
+  const auto3 = await create(t, auto1.key)
+  const auto4 = await create(t, auto1.key)
+
+  await auto1.append(encode({ addWriter: auto2.local.id }))
+  await auto1.append(encode({ addWriter: auto3.local.id }))
+  await auto1.append(encode({ addWriter: auto4.local.id }))
+  await replicateAndSync(auto1, auto2, auto3, auto4)
+  t.ok(auto2.writable && auto3.writable && auto4.writable, 'all joiners are writers')
+
+  // a multi-block remote append the room applies before it parks
+  const linkedFrom = auto1.local.length
+  await auto1.append([
+    encode({ msg: 'linked-1' }),
+    encode({ msg: 'linked-2' }),
+    encode({ msg: 'linked-3' })
+  ])
+  const linkedTo = auto1.local.length
+
+  // the middle writer applies it and appends a batch that links it
+  await replicateAndSync(auto1, auto3)
+  await auto3.append(encode({ msg: 'middle' }))
+  const middleTo = auto3.local.length
+
+  const middleBlock = await auto3.local.get(middleTo - 1)
+  t.ok(
+    encoding
+      .decodeOplog(middleBlock)
+      .links.some((link) => b4a.equals(link.key, auto1.local.key) && link.length === linkedTo),
+    'the middle batch links the range auto1 applied'
+  )
+
+  await replicateAndSync(auto1, auto2, auto3)
+
+  const appliedRemote = await auto2.system.get(auto1.local.key)
+  const appliedMiddle = await auto2.system.get(auto3.local.key)
+  t.is(appliedRemote.length, linkedTo, 'the room applied the multi-block range')
+  t.is(appliedMiddle.length, middleTo, 'and the middle batch that links it')
+
+  // a genuine new range the scheduler denies, parking the room
+  allow = false
+  offers.length = 0
+
+  const done12 = replicate(auto1, auto2)
+  t.teardown(done12)
+
+  await auto1.append(encode({ msg: 'deferred' }))
+  await waitFor(() => offers.length > 0).catch(() => {})
+  t.ok(offers.length > 0, 'the new range was offered')
+  if (offers.length === 0) return
+  await auto2.updated()
+  t.is(auto2._deferred, true, 'the denial parked the room')
+
+  // saved while parked: it links the middle batch, which links the range above
+  await auto2.append(encode({ msg: 'saved' }))
+  await waitFor(() => auto2.local.length === 1).catch(() => {})
+  t.is(auto2.local.length, 1, 'the saved write is in the local core')
+
+  // auto4 never saw the linked range or the middle batch
+  for (let i = 0; i < 6; i++) await auto4.append(encode({ msg: 'ahead-' + i }))
+  const ahead = auto4.local.length
+
+  const branchRemote = await auto4.system.get(auto1.local.key)
+  const branchMiddle = await auto4.system.get(auto3.local.key)
+  const branchLocal = await auto4.system.get(auto2.local.key)
+  t.is(branchRemote.length, linkedFrom, 'the other branch never applied the linked range')
+  t.is(branchMiddle.length, 0, 'nor the middle batch')
+  t.is(branchLocal.length, 0, 'nor the saved write built on them')
+
+  const done24 = replicate(auto2, auto4)
+  t.teardown(done24)
+
+  // the heads the landing installed, before anything can be replayed on top
+  let landedHeads = null
+  auto2.once('move-to', () => {
+    landedHeads = auto2.system.heads.slice()
+  })
+
+  const landed = await moveTo(auto2, { key: auto4.local.key, length: ahead })
+  t.ok(landed, 'the room landed on the other branch')
+  t.ok(
+    landedHeads !== null &&
+      !landedHeads.some((h) =>
+        [auto1, auto2, auto3].some((auto) => b4a.equals(h.key, auto.local.key))
+      ),
+    'the landed state has no head of the dependency chain or the saved write'
+  )
+  t.is(auto2._deferred, true, 'the room is still parked')
+
+  const permits = offers.length
+  await auto2.append(encode({ msg: 'fresh' }))
+
+  await waitFor(async () => {
+    const info = await auto2.system.get(auto2.local.key)
+    return info !== null && info.length === 2
+  }).catch(() => {})
+
+  t.alike([...(await appliedFrom(auto2, auto2))].sort(), [1, 2], 'both local writes applied')
+  t.is(auto2.local.length, 2, 'both are durably in the local core')
+  t.is(auto2._deferred, true, 'the public append did not reopen admission')
+  t.is(offers.length, permits, 'recovery asked the scheduler for nothing')
+  t.absent(
+    offers.find(
+      (o) =>
+        (b4a.equals(o.writerKey, auto1.local.key) && o.firstSeq < linkedTo) ||
+        (b4a.equals(o.writerKey, auto3.local.key) && o.firstSeq < middleTo)
+    ),
+    'neither replayed range was offered'
+  )
+
+  const deferred = await auto2.system.get(auto1.local.key)
+  const restoredMiddle = await auto2.system.get(auto3.local.key)
+  t.is(deferred.length, linkedTo, 'the deferred suffix stayed deferred while the chain replayed')
+  t.is(restoredMiddle.length, middleTo, 'the middle batch was restored behind the range it links')
+
+  // the suffix after the replayed range still needs its own grant
+  allow = true
+  await auto2.update()
+
+  await waitFor(async () => {
+    const info = await auto2.system.get(auto1.local.key)
+    return info !== null && info.length === auto1.local.length
+  }).catch(() => {})
+
+  t.is(
+    (await auto2.system.get(auto1.local.key)).length,
+    auto1.local.length,
+    'the granted suffix applied'
+  )
+  t.ok(
+    offers.some((o) => b4a.equals(o.writerKey, auto1.local.key) && o.firstSeq >= linkedTo),
+    'the new suffix was offered'
+  )
+})
+
 async function appliedFrom(auto, writer) {
   const prefix = b4a.toString(writer.local.key, 'hex') + '.'
   const lengths = new Set()
