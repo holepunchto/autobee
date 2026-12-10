@@ -529,7 +529,8 @@ test('batch - one scheduler can park a room and keep another running', async fun
   await a1.append(encode({ room: 'a' }))
   await b1.append(encode({ room: 'b' }))
 
-  await waitFor(() => scheduler.offers.some((o) => b4a.equals(o.roomKey, b2.key))).catch(() => {})
+  await waitFor(() => scheduler.offers.some((o) => b4a.equals(o.roomKey, a2.key)))
+  await waitFor(() => scheduler.offers.some((o) => b4a.equals(o.roomKey, b2.key)))
   await waitFor(async () => {
     const entry = await b2.view.get(b4a.from('latest'))
     return entry !== null && decode(entry.value).room === 'b'
@@ -552,47 +553,52 @@ test('batch - one scheduler can park a room and keep another running', async fun
   )
 })
 
-test('batch - a non-boolean onblock result is an error, not a grant', async function (t) {
-  const auto1 = await create(t)
+for (const [kind, result] of [
+  ['a promise', () => Promise.resolve(true)],
+  ['no return value', () => undefined]
+]) {
+  test(`batch - an invalid onblock result (${kind}) is an error, not a grant`, async function (t) {
+    const auto1 = await create(t)
 
-  let armed = false
-  const applied = []
+    let armed = false
+    const applied = []
 
-  const auto2 = await create(t, auto1.key, {
-    fastForward: false,
-    onblock() {
-      return armed ? Promise.resolve(true) : true
-    },
-    apply(nodes, view, host) {
-      for (const node of nodes) applied.push(b4a.toString(node.key, 'hex') + '.' + node.length)
-      return apply(nodes, view, host)
-    }
+    const auto2 = await create(t, auto1.key, {
+      fastForward: false,
+      onblock() {
+        return armed ? result() : true
+      },
+      apply(nodes, view, host) {
+        for (const node of nodes) applied.push(b4a.toString(node.key, 'hex') + '.' + node.length)
+        return apply(nodes, view, host)
+      }
+    })
+
+    await auto1.append(encode({ addWriter: auto2.local.id }))
+    await replicateAndSync(auto1, auto2)
+
+    applied.length = 0
+    armed = true
+
+    const done = replicate(auto1, auto2)
+    t.teardown(done)
+
+    const failed = new Promise((resolve) => auto2.once('error', resolve))
+
+    await auto1.append(encode({ msg: 'must-not-apply' }))
+    await auto2.wakeup({ key: auto1.local.key, length: auto1.local.length })
+
+    const error = await Promise.race([
+      failed,
+      new Promise((resolve) => setTimeout(resolve, 2000, null))
+    ])
+
+    t.ok(error, 'the non-boolean result surfaced through the error path')
+    t.ok(error && /boolean/.test(error.message), 'the error names the boolean contract')
+    t.is(auto2.getLastError(), error, 'the error went through the usual handler path')
+    t.is(applied.length, 0, 'nothing was admitted')
   })
-
-  await auto1.append(encode({ addWriter: auto2.local.id }))
-  await replicateAndSync(auto1, auto2)
-
-  applied.length = 0
-  armed = true
-
-  const done = replicate(auto1, auto2)
-  t.teardown(done)
-
-  const failed = new Promise((resolve) => auto2.once('error', resolve))
-
-  await auto1.append(encode({ msg: 'must-not-apply' }))
-  await auto2.wakeup({ key: auto1.local.key, length: auto1.local.length })
-
-  const error = await Promise.race([
-    failed,
-    new Promise((resolve) => setTimeout(resolve, 2000, null))
-  ])
-
-  t.ok(error, 'the non-boolean result surfaced through the error path')
-  t.ok(error && /boolean/.test(error.message), 'the error names the boolean contract')
-  t.is(auto2.getLastError(), error, 'the error went through the usual handler path')
-  t.is(applied.length, 0, 'nothing was admitted')
-})
+}
 
 test('batch - a rejected async onblock result takes the error path, not the process', async function (t) {
   const auto1 = await create(t)
