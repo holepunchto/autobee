@@ -974,13 +974,14 @@ test('untrusted-writers - a pinned hint is not stranded behind stalled exemption
   t.ok(kept, 'the kept hint was admitted once its author was pinned')
   t.is(kept.announcedLength, 3, 'with the greatest length')
   t.is(calls, 2, 'still without a further lookup')
-  t.is(auto.writers.exemptions.size, 2, 'the outstanding lookup still counts')
+  t.is(auto.writers.exemptions.size, 1, 'the pinned record released its slot')
+  t.is(auto.writers._lookups, 2, 'its outstanding lookup still counts')
 
-  // its old answer releases the slot without deciding the pinned key again
+  // its old answer releases the call without deciding the pinned key again
   lookups.get(b4a.toHex(alsoBlocked))(false)
   await t.execution(
-    waitFor(() => auto.writers.exemptions.size === 1),
-    'the settled lookup released its slot'
+    waitFor(() => auto.writers._lookups === 1),
+    'the settled lookup released its call'
   )
 
   t.is(calls, 2, 'and was not asked again')
