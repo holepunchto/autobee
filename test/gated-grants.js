@@ -1,6 +1,7 @@
 const test = require('brittle')
 const b4a = require('b4a')
-const { create, replicate, replicateAndSync, sync, encode } = require('./helpers')
+const encoding = require('../lib/encoding.js')
+const { create, replicate, replicateAndSync, sync, encode, within } = require('./helpers')
 
 // Scheme: a grant is capped at its carrying node's resolved weight, so
 // weight classes are self-governing - only a peer standing at w (or above)
@@ -472,4 +473,66 @@ test('gated grants - a tier goes quiet once one peer at that standing answers', 
     g.system.promotions.digest.some((flag) => flag),
     'every tier is quiet once the index is empty'
   )
+})
+
+test('gated grants - a rescan raised while the standing is read survives the scan', async function (t) {
+  const g = await create(t)
+  const m = await create(t, g.key)
+  const b = await create(t, g.key)
+  const u = await create(t, g.key)
+
+  await g.append(encode({ addWriter: m.local.id, weight: 2 }))
+  await g.append(encode({ addWriter: u.local.id, weight: 3 }))
+  await g.append(encode({ msg: 'g-approves' }))
+  await replicateAndSync(g, m, b, u)
+
+  await m.append(encode({ msg: 'm-cites' }))
+  await u.append(encode({ msg: 'u-cites' }))
+  await replicateAndSync(g, m, b, u)
+
+  // m stands at 2, so its weight-3 request for b waits for a standing-3 peer
+  await m.append(encode({ addWriter: b.local.id, weight: 3 }))
+  await replicateAndSync(m, b, u)
+  t.is(await u.system.pendingPromotion(b.local.key), 3, 'u has a promotion request to serve')
+
+  // hold the scan right after its standing read, and raise a new rescan there:
+  // the scan must not consume a hint it never took
+  const standing = u._standing
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  let armed = true
+
+  u._standing = async function (...args) {
+    const value = await standing.apply(this, args)
+    if (armed) {
+      armed = false
+      u._approvalCheck = true
+      entered.resolve()
+      await release.promise
+    }
+    return value
+  }
+
+  // observe a rejection immediately, so a real error is not left pending on
+  // the gate and then swallowed by the release below
+  const appending = u.append(encode({ value: 'carried' })).then(
+    () => null,
+    (err) => err
+  )
+
+  try {
+    await within(entered.promise)
+    release.resolve()
+
+    const err = await within(appending)
+    t.absent(err, 'the append was not rejected while the rescan was held')
+  } finally {
+    release.resolve()
+    u._standing = standing
+  }
+
+  const last = encoding.decodeOplog(await u.local.get(u.local.length - 1))
+  const approval = last.approvals && last.approvals.find((a) => b4a.equals(a.key, b.local.key))
+  t.ok(approval, 'the scan still sent the approval it collected')
+  t.ok(u._approvalCheck, 'the concurrently raised rescan was not consumed')
 })

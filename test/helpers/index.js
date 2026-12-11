@@ -25,6 +25,7 @@ exports.decode = decode
 exports.dump = dump
 exports.encryptionKey = encryptionKey
 exports.waitFor = waitFor
+exports.within = within
 
 function encode(val) {
   return b4a.from(JSON.stringify(val))
@@ -292,6 +293,24 @@ async function caughtUp(a, b) {
     const info = await a.system.get(b.local.key)
     if (info && info.length === b.local.length) return
     await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+}
+
+// Bound a wait on a test gate or on a settlement: a missing entry or result
+// fails the assertion instead of hanging the suite, and the timer never
+// outlives the wait
+async function within(promise, ms = 5000) {
+  let timer = null
+
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('within: timed out after ' + ms + 'ms')), ms)
+      })
+    ])
+  } finally {
+    clearTimeout(timer)
   }
 }
 
