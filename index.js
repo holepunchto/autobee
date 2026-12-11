@@ -1524,7 +1524,7 @@ module.exports = class Autobee extends ReadyResource {
   _hasUnappliedWriters() {
     for (const w of this.writers.active.values()) {
       if (w === this.writers.localWriter || w.isFrozen) continue
-      // admitted but not opened yet: the hint has not been handed off
+      // tracked but not opened yet: nothing has been read from it, so it counts
       if (w.core === null || w.length < w.core.length) return true
     }
 
