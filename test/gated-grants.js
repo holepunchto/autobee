@@ -536,3 +536,64 @@ test('gated grants - a rescan raised while the standing is read survives the sca
   t.ok(approval, 'the scan still sent the approval it collected')
   t.ok(u._approvalCheck, 'the concurrently raised rescan was not consumed')
 })
+
+test('gated grants - a refused run does not count as an approval sent', async function (t) {
+  const drift = 3 * 3600 * 1000
+  const g = await create(t)
+  const m = await create(t, g.key)
+  const b = await create(t, g.key)
+  const u = await create(t, g.key)
+
+  await g.append(encode({ addWriter: m.local.id, weight: 2 }))
+  await g.append(encode({ addWriter: u.local.id, weight: 3 }))
+  await g.append(encode({ msg: 'g-approves' }))
+  await replicateAndSync(g, m, b, u)
+
+  await m.append(encode({ msg: 'm-cites' }))
+  await u.append(encode({ msg: 'u-cites' }))
+  await replicateAndSync(g, m, b, u)
+
+  await m.append(encode({ addWriter: b.local.id, weight: 3 }))
+  await replicateAndSync(m, b, u)
+
+  t.is(await u.system.pendingPromotion(b.local.key), 3, 'u has a promotion request to serve')
+
+  // the reader can never admit this run, so the approval it carried was never sent
+  const now = u._now
+  u._now = () => now() + drift
+  const start = u.local.length
+  await t.exception(u.append(encode({ value: 'ahead' })), /refused/i)
+  u._now = now
+
+  t.is(u.local.length, start, 'the refused run did not persist')
+
+  // the next write has to carry it again rather than skip it as already sent
+  await u.append(encode({ value: 'carried' }))
+  await replicateAndSync(g, m, b, u)
+
+  const last = encoding.decodeOplog(await u.local.get(u.local.length - 1))
+  const approval = last.approvals && last.approvals.find((a) => b4a.equals(a.key, b.local.key))
+  t.ok(approval, 'the approval was carried by the run that landed')
+})
+
+test('gated grants - the notes we keep are bounded per room', async function (t) {
+  const auto = await create(t)
+  await auto.append(encode({ init: true }))
+
+  const node = { key: auto.local.key, length: auto.local.length }
+
+  // a note whose node is not on our core is dropped on sight
+  auto._approvedPending.set('stale', { key: b4a.alloc(32), length: 1, weight: 1 })
+
+  let last = null
+  for (let i = 0; i < 2000; i++) {
+    const key = b4a.alloc(32)
+    key.writeUInt32BE(i)
+    last = b4a.toString(key, 'hex')
+    auto._recordApprovals([{ key, weight: 1 }], node)
+  }
+
+  t.ok(auto._approvedPending.size <= 1024, 'the map stayed within the bound')
+  t.absent(auto._approvedPending.has('stale'), 'an unbacked note was swept')
+  t.ok(auto._approvedPending.has(last), 'the newest note survived')
+})
