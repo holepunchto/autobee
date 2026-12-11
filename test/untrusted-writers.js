@@ -1037,6 +1037,53 @@ test('untrusted-writers - the boot cursor does not pass an unresolved exemption'
   t.pass('the settled exemption lets the cursor advance')
 })
 
+test('untrusted-writers - an exempted writer holds the boot cursor until it opens', async function (t) {
+  const exempt = crypto.keyPair().publicKey
+  const ordinary = crypto.keyPair().publicKey
+
+  const auto = await create(t, { isTrusted: (k) => b4a.equals(k, exempt) })
+
+  await auto.append(encode({ init: true }))
+  await auto.update()
+
+  auto.previousDrain = 1000
+  await auto._storeBoot()
+  t.is(await storedDrain(auto), 1000, 'a settled cursor persists')
+
+  // an ordinary hint is tracked from the system again on a restart, so an
+  // unopened core of its own does not hold the cursor
+  auto.writers.wakeup(ordinary, 1)
+  t.is(auto.writers.get(ordinary).core, null, 'the ordinary writer has not opened')
+
+  auto.previousDrain = 2000
+  await auto._storeBoot()
+  t.is(await storedDrain(auto), 2000, 'an ordinary unopened writer lets it advance')
+
+  // the exemption's hint lives nowhere else, so its writer holds the cursor
+  auto.writers.maxUntrustedWriters = 0
+  const exemptions = trackExemptions(auto.writers)
+  auto.writers.wakeup(exempt, 4)
+  await Promise.all(exemptions.get(b4a.toHex(exempt)))
+
+  const writer = auto.writers.get(exempt)
+  t.ok(writer && writer.isExempt, 'the trusted key was admitted by an exemption')
+  t.is(writer.core, null, 'and has not opened yet')
+
+  auto.previousDrain = 3000
+  await auto._storeBoot()
+  t.is(await storedDrain(auto), 2000, 'the exempted writer holds the cursor')
+
+  await auto.update()
+
+  await t.execution(
+    waitFor(async () => {
+      await auto._storeBoot()
+      return (await storedDrain(auto)) === 3000
+    }),
+    'the opened writer lets it advance'
+  )
+})
+
 function trackExemptions(writers) {
   const pending = new Map()
   const admit = writers._runExemption.bind(writers)

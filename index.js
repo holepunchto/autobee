@@ -1558,8 +1558,15 @@ module.exports = class Autobee extends ReadyResource {
   _hasUnappliedWriters() {
     for (const w of this.writers.active.values()) {
       if (w === this.writers.localWriter || w.isFrozen) continue
-      // tracked but not opened yet: nothing has been read from it, so it counts
-      if (w.core === null || w.length < w.core.length) return true
+
+      // an ordinary writer is tracked from the system again on a restart, an
+      // exemption's hint is not: it lives nowhere else until its core opens
+      if (w.core === null) {
+        if (w.isExempt) return true
+        continue
+      }
+
+      if (w.length < w.core.length) return true
     }
 
     return false
