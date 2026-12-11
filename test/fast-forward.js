@@ -1304,6 +1304,322 @@ test('every candidate runs, the best two hanging do not hold a third up', async 
   auto.writers.fastForward = null
 })
 
+test('a deferred batch is covered by a fast-forward and never applied', async function (t) {
+  t.timeout(60000)
+
+  const applied = []
+  const offers = []
+  let armed = false
+
+  const auto1 = await create(t)
+  const auto2 = await create(t, auto1.key, {
+    onblock(roomKey, writerKey, firstSeq, count) {
+      offers.push({ roomKey, writerKey, firstSeq, count })
+      return !armed
+    },
+    apply(nodes, view, host) {
+      for (const node of nodes) applied.push(b4a.toString(node.key, 'hex') + '.' + node.length)
+      return apply(nodes, view, host)
+    }
+  })
+  const auto3 = await create(t, auto1.key)
+
+  await auto1.append(encode({ addWriter: auto2.local.id }))
+  await auto1.append(encode({ addWriter: auto3.local.id }))
+  await replicateAndSync(auto1, auto2, auto3)
+  t.ok(auto2.writable && auto3.writable, 'both joiners are writers')
+
+  offers.length = 0
+  const before = await dump(auto2)
+  const firstSeq = auto1.local.length
+  const denied = new Set(
+    [1, 2, 3].map((i) => b4a.toString(auto1.local.key, 'hex') + '.' + (firstSeq + i))
+  )
+
+  // auto3 applies the batch first, so its head covers it
+  const done13 = replicate(auto1, auto3)
+
+  const done12 = replicate(auto1, auto2)
+  t.teardown(done12)
+
+  armed = true
+  await auto1.append([
+    encode({ msg: 'deferred-1' }),
+    encode({ msg: 'deferred-2' }),
+    encode({ msg: 'deferred-3' })
+  ])
+
+  await waitFor(() => offers.length > 0).catch(() => {})
+  t.ok(offers.length > 0, 'the batch was offered')
+  if (offers.length === 0) return
+  await auto2.updated()
+  t.is(await dump(auto2), before, 'the batch is parked, not applied')
+  t.is(offers.length, 1, 'the batch was offered once')
+
+  await waitFor(async () => {
+    const info = await auto3.system.get(auto1.local.key)
+    return info !== null && info.length === auto1.local.length
+  }).catch(() => {})
+  const covered = await auto3.system.get(auto1.local.key)
+  t.is(covered && covered.length, auto1.local.length, 'auto3 applied the deferred batch')
+  await done13()
+
+  // auto3 is now far enough ahead, a head we never tracked while parked
+  for (let i = 0; i < 20; i++) await auto3.append(encode({ msg: 'ahead-' + i }))
+
+  const landed = new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), 10_000)
+    auto2.once('move-to', (to) => {
+      clearTimeout(timer)
+      resolve(to)
+    })
+  })
+
+  const done23 = replicate(auto2, auto3)
+  t.teardown(done23)
+  await auto2.wakeup({ key: auto3.local.key, length: auto3.local.length })
+
+  const block = await auto3.local.get(auto3.local.length - 1)
+  const { views } = encoding.decodeOplog(block)
+
+  const to = await landed
+  t.ok(to, 'a normal fast-forward landed while the room was parked')
+  t.ok(to && b4a.equals(to.key, views.system.key), 'it landed on the newly tracked head')
+  t.absent(
+    applied.find((ref) => denied.has(ref)),
+    'apply never saw the covered batch during the landing'
+  )
+
+  // still parked: the landing must reconcile the writers it covered
+  const writer = auto2.writers.get(auto1.local.key)
+  const coveredBySystem = await auto2.system.get(auto1.local.key)
+  await auto2.wakeup({ key: auto1.local.key, length: auto1.local.length })
+
+  t.is(auto2._deferred, true, 'the reconciliation drain stayed parked')
+  t.is(coveredBySystem.length, auto1.local.length, 'the landed system covered the batch')
+  t.is(writer.length, coveredBySystem.length, 'the parked drain moved the writer cursor')
+  t.absent(auto2._hasUnappliedWriters(), 'no covered writer looks unapplied after the landing')
+  t.ok(writer.isClosed, 'the covered writer was retired while parked')
+
+  armed = false
+  const retryOffers = offers.length
+  await auto2.update()
+
+  t.absent(
+    applied.find((ref) => denied.has(ref)),
+    'the covered batch was not applied, even after an explicit retry'
+  )
+  t.is(
+    offers.slice(retryOffers).filter((o) => b4a.equals(o.writerKey, auto1.local.key)).length,
+    0,
+    'the covered batch was not offered again'
+  )
+
+  // the landing left sparse views, keep a stream open while they read back
+  const connected = replicate(auto1, auto2, auto3)
+  t.teardown(connected)
+  await sync(auto1, auto2, auto3)
+  t.ok(await same(auto1, auto2, auto3), 'all peers converge')
+})
+
+test('a saved local write replays its dependency chain after a landing while parked', async function (t) {
+  t.timeout(60000)
+
+  const offers = []
+  const applied = []
+  let allow = true
+
+  const auto1 = await create(t)
+  const auto2 = await create(t, auto1.key, {
+    onblock(roomKey, writerKey, firstSeq, count) {
+      offers.push({ roomKey, writerKey, firstSeq, count })
+      return allow
+    },
+    apply(nodes, view, host) {
+      applied.push(nodes.map((node) => b4a.toString(node.key, 'hex') + '.' + node.length))
+      return apply(nodes, view, host)
+    }
+  })
+  const auto3 = await create(t, auto1.key)
+  const auto4 = await create(t, auto1.key)
+  const auto5 = await create(t, auto1.key)
+
+  await auto1.append(encode({ addWriter: auto2.local.id }))
+  await auto1.append(encode({ addWriter: auto5.local.id }))
+  await replicateAndSync(auto1, auto2, auto3, auto4, auto5)
+  t.ok(auto2.writable && auto5.writable, 'the joiners are writers')
+  t.absent(auto3.writable || auto4.writable, 'neither middle writer is admitted yet')
+
+  // the chain: auto1's three-block range admits auto3, auto3's batch admits
+  // auto4, and auto4's batch is what the saved local write below links
+  const linkedFrom = auto1.local.length
+  await auto1.append([
+    encode({ msg: 'linked-1' }),
+    encode({ addWriter: auto3.local.id }),
+    encode({ msg: 'linked-3' })
+  ])
+  const linkedTo = auto1.local.length
+  t.is(linkedTo, linkedFrom + 3, 'the linked range is one three-block batch')
+
+  await replicateAndSync(auto1, auto3)
+  t.ok(auto3.writable, 'the linked range admitted the first middle writer')
+  await auto3.append(encode({ msg: 'middle', addWriter: auto4.local.id }))
+  const middleTo = auto3.local.length
+
+  const middleBlock = await auto3.local.get(middleTo - 1)
+  t.ok(
+    encoding
+      .decodeOplog(middleBlock)
+      .links.some((link) => b4a.equals(link.key, auto1.local.key) && link.length === linkedTo),
+    'the first middle batch links the range auto1 applied'
+  )
+
+  await replicateAndSync(auto1, auto3, auto4)
+  t.ok(auto4.writable, 'the first middle batch admitted the second middle writer')
+  await auto4.append(encode({ msg: 'last' }))
+  const lastTo = auto4.local.length
+
+  const lastBlock = await auto4.local.get(lastTo - 1)
+  t.ok(
+    encoding
+      .decodeOplog(lastBlock)
+      .links.some((link) => b4a.equals(link.key, auto3.local.key) && link.length === middleTo),
+    'the second middle batch links the first'
+  )
+
+  await replicateAndSync(auto1, auto2, auto3, auto4)
+
+  const appliedRemote = await auto2.system.get(auto1.local.key)
+  const appliedMiddle = await auto2.system.get(auto3.local.key)
+  const appliedLast = await auto2.system.get(auto4.local.key)
+  t.is(appliedRemote.length, linkedTo, 'the room applied the multi-block range')
+  t.is(appliedMiddle.length, middleTo, 'and the batch that admits the first middle writer')
+  t.is(appliedLast.length, lastTo, 'and the one that admits the second')
+
+  // a new range the scheduler denies parks the room
+  allow = false
+  offers.length = 0
+
+  const done12 = replicate(auto1, auto2)
+  t.teardown(done12)
+
+  await auto1.append(encode({ msg: 'deferred' }))
+  await waitFor(() => offers.length > 0).catch(() => {})
+  t.ok(offers.length > 0, 'the new range was offered')
+  if (offers.length === 0) return
+  await auto2.updated()
+  t.is(auto2._deferred, true, 'the denial parked the room')
+
+  // saved while parked: it links auto4's batch, two grants past auto1's range
+  await auto2.append(encode({ msg: 'saved' }))
+  await waitFor(() => auto2.local.length === 1).catch(() => {})
+  t.is(auto2.local.length, 1, 'the saved write is in the local core')
+
+  // auto5 never saw the chain
+  for (let i = 0; i < 6; i++) await auto5.append(encode({ msg: 'ahead-' + i }))
+  const ahead = auto5.local.length
+
+  const branchRemote = await auto5.system.get(auto1.local.key)
+  const branchMiddle = await auto5.system.get(auto3.local.key)
+  const branchLast = await auto5.system.get(auto4.local.key)
+  const branchLocal = await auto5.system.get(auto2.local.key)
+  t.is(branchRemote.length, linkedFrom, 'the other branch never applied the linked range')
+  t.absent(branchMiddle, 'nor admitted the first middle writer')
+  t.absent(branchLast, 'nor the second')
+  t.is(branchLocal.length, 0, 'nor applied the saved write built on them')
+
+  const done25 = replicate(auto2, auto5)
+  t.teardown(done25)
+
+  // the heads the landing installed, before anything can be replayed on top
+  let landedHeads = null
+  let appliedAtLanding = 0
+  auto2.once('move-to', () => {
+    landedHeads = auto2.system.heads.slice()
+    appliedAtLanding = applied.length
+  })
+
+  const landed = await moveTo(auto2, { key: auto5.local.key, length: ahead })
+  t.ok(landed, 'the room landed on the other branch')
+  t.ok(
+    landedHeads !== null &&
+      !landedHeads.some((h) =>
+        [auto1, auto2, auto3, auto4].some((auto) => b4a.equals(h.key, auto.local.key))
+      ),
+    'the landed state has no head of the dependency chain or the saved write'
+  )
+  t.is(auto2._deferred, true, 'the room is still parked')
+
+  const permits = offers.length
+  await auto2.append(encode({ msg: 'fresh' }))
+
+  await waitFor(async () => {
+    const info = await auto2.system.get(auto2.local.key)
+    return info !== null && info.length === 2
+  }).catch(() => {})
+
+  t.alike([...(await appliedFrom(auto2, auto2))].sort(), [1, 2], 'both local writes applied')
+  t.is(auto2.local.length, 2, 'both are durably in the local core')
+  t.is(auto2._deferred, true, 'the public append did not reopen admission')
+  t.is(offers.length, permits, 'recovery asked the scheduler for nothing')
+  t.absent(
+    offers.find(
+      (o) =>
+        (b4a.equals(o.writerKey, auto1.local.key) && o.firstSeq < linkedTo) ||
+        (b4a.equals(o.writerKey, auto3.local.key) && o.firstSeq < middleTo) ||
+        (b4a.equals(o.writerKey, auto4.local.key) && o.firstSeq < lastTo)
+    ),
+    'none of the replayed ranges was offered'
+  )
+
+  const deferred = await auto2.system.get(auto1.local.key)
+  const restoredMiddle = await auto2.system.get(auto3.local.key)
+  const restoredLast = await auto2.system.get(auto4.local.key)
+  t.is(deferred.length, linkedTo, 'the deferred suffix stayed deferred while the chain replayed')
+  t.is(
+    restoredMiddle && restoredMiddle.length,
+    middleTo,
+    'the first middle batch came back behind the range it links'
+  )
+  t.is(restoredLast && restoredLast.length, lastTo, 'and the second behind the first')
+
+  // the range was restored whole and each admitting batch came back in order
+  const hexRoot = b4a.toString(auto1.local.key, 'hex')
+  const hexMiddle = b4a.toString(auto3.local.key, 'hex')
+  const hexLast = b4a.toString(auto4.local.key, 'hex')
+  const replayed = applied.slice(appliedAtLanding)
+  const rootBatch = replayed.findIndex((batch) => batch.includes(hexRoot + '.' + (linkedFrom + 1)))
+  const middleBatch = replayed.findIndex((batch) => batch.includes(hexMiddle + '.' + middleTo))
+  const lastBatch = replayed.findIndex((batch) => batch.includes(hexLast + '.' + lastTo))
+
+  t.alike(
+    replayed[rootBatch],
+    [1, 2, 3].map((i) => hexRoot + '.' + (linkedFrom + i)),
+    'the replayed range went in as one batch'
+  )
+  t.ok(middleBatch > rootBatch, 'the first middle batch waited for the admission it depends on')
+  t.ok(lastBatch > middleBatch, 'and the second waited for its own')
+
+  // the suffix after the replayed range still needs its own grant
+  allow = true
+  await auto2.update()
+
+  await waitFor(async () => {
+    const info = await auto2.system.get(auto1.local.key)
+    return info !== null && info.length === auto1.local.length
+  }).catch(() => {})
+
+  t.is(
+    (await auto2.system.get(auto1.local.key)).length,
+    auto1.local.length,
+    'the granted suffix applied'
+  )
+  t.ok(
+    offers.some((o) => b4a.equals(o.writerKey, auto1.local.key) && o.firstSeq >= linkedTo),
+    'the new suffix was offered'
+  )
+})
+
 async function appliedFrom(auto, writer) {
   const prefix = b4a.toString(writer.local.key, 'hex') + '.'
   const lengths = new Set()
