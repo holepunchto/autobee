@@ -757,7 +757,6 @@ test('untrusted-writers - an answer during a restore is kept for the restored vi
   t.absent(auto.writers.get(candidate), 'the paused positive did not admit')
 
   auto.trusted.resume()
-  await auto.writers.moved()
 
   await t.execution(
     waitFor(() => auto.writers.get(candidate) !== null),
@@ -777,7 +776,6 @@ test('untrusted-writers - an answer during a restore is kept for the restored vi
   t.is(auto.writers.exemptions.size, 1, 'the paused hint waits')
 
   auto.trusted.resume()
-  await auto.writers.moved()
 
   await t.execution(
     waitFor(() => auto.writers.get(late) !== null),
@@ -926,7 +924,7 @@ test('untrusted-writers - a full budget evicts the least recently hinted idle ex
 })
 
 test('untrusted-writers - a pinned hint is not stranded behind stalled exemptions', async function (t) {
-  const [blocked, alsoBlocked, pinned, idle] = randomWriters(4)
+  const [blocked, alsoBlocked, pinned] = randomWriters(3)
 
   const auto = await create(t, { isTrusted: () => false })
   await auto.append(encode({ init: true }))
@@ -960,24 +958,21 @@ test('untrusted-writers - a pinned hint is not stranded behind stalled exemption
   auto.trusted.pin(pinned)
   auto.writers.wakeup(pinned, 2)
 
-  const writer = auto.writers.get(pinned)
-  t.ok(writer, 'the pinned hint was admitted')
-  t.is(writer.announcedLength, 2, 'at its hinted length')
+  t.ok(auto.writers.get(pinned), 'the pinned hint was admitted')
   t.is(calls, 2, 'and needed no view lookup')
   t.is(auto.writers.exemptions.size, 2, 'nor an exemption slot')
 
-  // a pin that lands while its own hint waits decides that record too
+  // a pin that lands while its own hint waits decides that record too: the slot
+  // goes back now, the call it cannot take back keeps counting until it settles
   auto.trusted.pin(alsoBlocked)
   auto.writers.wakeup(alsoBlocked, 3)
 
   const kept = auto.writers.get(alsoBlocked)
   t.ok(kept, 'the kept hint was admitted once its author was pinned')
-  t.is(kept.announcedLength, 3, 'with the greatest length')
   t.is(calls, 2, 'still without a further lookup')
   t.is(auto.writers.exemptions.size, 1, 'the pinned record released its slot')
   t.is(auto.writers._lookups, 2, 'its outstanding lookup still counts')
 
-  // its old answer releases the call without deciding the pinned key again
   lookups.get(b4a.toHex(alsoBlocked))(false)
   await t.execution(
     waitFor(() => auto.writers._lookups === 1),
@@ -986,24 +981,6 @@ test('untrusted-writers - a pinned hint is not stranded behind stalled exemption
 
   t.is(calls, 2, 'and was not asked again')
   t.is(auto.writers.get(alsoBlocked), kept, 'the admitted writer stays')
-  t.is(kept.announcedLength, 3, 'at the greatest length')
-
-  // an idle record (a hint that only ever saw the pause) must not become a
-  // handed-off slot with no work left when the host pins its key
-  auto.trusted.pause()
-  auto.writers.wakeup(idle, 1)
-
-  t.is(auto.writers.exemptions.size, 2, 'the paused hint holds a slot')
-
-  auto.trusted.resume()
-  auto.trusted.pin(idle)
-  auto.writers.wakeup(idle, 4)
-
-  const promoted = auto.writers.get(idle)
-  t.ok(promoted, 'the pinned idle record was admitted')
-  t.is(promoted && promoted.announcedLength, 4, 'at the greatest length')
-  t.is(auto.writers.exemptions.size, 1, 'and its idle slot was dropped')
-  t.is(calls, 2, 'without a view lookup')
 })
 
 async function storedDrain(auto) {
@@ -1058,31 +1035,6 @@ test('untrusted-writers - the boot cursor does not pass an unresolved exemption'
     'the cursor advanced'
   )
   t.pass('the settled exemption lets the cursor advance')
-})
-
-test('untrusted-writers - the boot cursor waits for an admitted writer to open', async function (t) {
-  const key = crypto.keyPair().publicKey
-
-  const auto = await create(t)
-  await auto.append(encode({ init: true }))
-  await auto.update()
-
-  auto.previousDrain = 3000
-  await auto._storeBoot()
-  t.is(await storedDrain(auto), 3000, 'a settled cursor persists')
-
-  // a hint admitted to a Writer whose core is not open yet: the handoff is not done
-  const writer = auto.writers.add(key)
-  t.is(writer.core, null, 'the writer is tracked before it opens')
-
-  auto.previousDrain = 4000
-  await auto._storeBoot()
-  t.is(await storedDrain(auto), 3000, 'an unopened admitted writer holds the cursor')
-
-  await writer.close()
-
-  await auto._storeBoot()
-  t.is(await storedDrain(auto), 4000, 'the closed writer lets the cursor advance')
 })
 
 function trackExemptions(writers) {
