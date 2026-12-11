@@ -1180,7 +1180,7 @@ test('a deferred batch is covered by a fast-forward and never applied', async fu
     [1, 2, 3].map((i) => b4a.toString(auto1.local.key, 'hex') + '.' + (firstSeq + i))
   )
 
-  // auto3 applies the deferred batch first, so its head covers it
+  // auto3 applies the batch first, so its head covers it
   const done13 = replicate(auto1, auto3)
 
   const done12 = replicate(auto1, auto2)
@@ -1208,7 +1208,7 @@ test('a deferred batch is covered by a fast-forward and never applied', async fu
   t.is(covered && covered.length, auto1.local.length, 'auto3 applied the deferred batch')
   await done13()
 
-  // auto3 is now far enough ahead, and a head we have not tracked while parked
+  // auto3 is now far enough ahead, a head we never tracked while parked
   for (let i = 0; i < 20; i++) await auto3.append(encode({ msg: 'ahead-' + i }))
 
   const landed = new Promise((resolve) => {
@@ -1234,7 +1234,7 @@ test('a deferred batch is covered by a fast-forward and never applied', async fu
     'apply never saw the covered batch during the landing'
   )
 
-  // still parked: the landed system must reconcile the writers it covered
+  // still parked: the landing must reconcile the writers it covered
   const writer = auto2.writers.get(auto1.local.key)
   const coveredBySystem = await auto2.system.get(auto1.local.key)
   await auto2.wakeup({ key: auto1.local.key, length: auto1.local.length })
@@ -1294,8 +1294,8 @@ test('a saved local write replays its dependency chain after a landing while par
   t.ok(auto2.writable && auto5.writable, 'the joiners are writers')
   t.absent(auto3.writable || auto4.writable, 'neither middle writer is admitted yet')
 
-  // one multi-block remote append the room applies before it parks, which also
-  // admits the first middle writer: a landing that drops it drops that admission
+  // the chain: auto1's three-block range admits auto3, auto3's batch admits
+  // auto4, and auto4's batch is what the saved local write below links
   const linkedFrom = auto1.local.length
   await auto1.append([
     encode({ msg: 'linked-1' }),
@@ -1305,7 +1305,6 @@ test('a saved local write replays its dependency chain after a landing while par
   const linkedTo = auto1.local.length
   t.is(linkedTo, linkedFrom + 3, 'the linked range is one three-block batch')
 
-  // that writer applies it, is admitted by it, then links it while admitting the next
   await replicateAndSync(auto1, auto3)
   t.ok(auto3.writable, 'the linked range admitted the first middle writer')
   await auto3.append(encode({ msg: 'middle', addWriter: auto4.local.id }))
@@ -1341,7 +1340,7 @@ test('a saved local write replays its dependency chain after a landing while par
   t.is(appliedMiddle.length, middleTo, 'and the batch that admits the first middle writer')
   t.is(appliedLast.length, lastTo, 'and the one that admits the second')
 
-  // a genuine new range the scheduler denies, parking the room
+  // a new range the scheduler denies parks the room
   allow = false
   offers.length = 0
 
@@ -1355,8 +1354,7 @@ test('a saved local write replays its dependency chain after a landing while par
   await auto2.updated()
   t.is(auto2._deferred, true, 'the denial parked the room')
 
-  // saved while parked: it links the second middle batch, two missing grants
-  // away from the range the first one links
+  // saved while parked: it links auto4's batch, two grants past auto1's range
   await auto2.append(encode({ msg: 'saved' }))
   await waitFor(() => auto2.local.length === 1).catch(() => {})
   t.is(auto2.local.length, 1, 'the saved write is in the local core')
@@ -1429,8 +1427,7 @@ test('a saved local write replays its dependency chain after a landing while par
   )
   t.is(restoredLast && restoredLast.length, lastTo, 'and the second behind the first')
 
-  // the dropped range was restored whole, and each writer it admits was not let
-  // in before that admission came back through the system
+  // the range was restored whole and each admitting batch came back in order
   const hexRoot = b4a.toString(auto1.local.key, 'hex')
   const hexMiddle = b4a.toString(auto3.local.key, 'hex')
   const hexLast = b4a.toString(auto4.local.key, 'hex')

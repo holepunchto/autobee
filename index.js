@@ -148,7 +148,7 @@ module.exports = class Autobee extends ReadyResource {
     this._preapply = handlers.preapply || null
     this._preApplied = false
     this._onblock = handlers.onblock || null
-    // a denied room stops collecting remote batches until an explicit update()
+    // a denied room stops taking new remote batches until an explicit update()
     this._deferred = false
     this._remapper = null
     this._remapFailed = false
@@ -648,7 +648,6 @@ module.exports = class Autobee extends ReadyResource {
   }
 
   update() {
-    // an explicit retry reopens remote admission, automatic wakes do not
     this._deferred = false
     return this._bump(false)
   }
@@ -1097,7 +1096,7 @@ module.exports = class Autobee extends ReadyResource {
     this._updateLocalCore = local
 
     let runs = 0
-    // internal wait for appends, not a caller grant, so a deferred room stays deferred
+    // an internal wait, not a caller grant: a deferred room stays deferred
     while (!this._interrupting && this.appending && runs++ < 16) await this._bump(false)
     this.bumpSoon()
   }
