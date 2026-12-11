@@ -1298,6 +1298,22 @@ module.exports = class Autobee extends ReadyResource {
     if (hints.check) this._approvalCheck = true
   }
 
+  // what we emitted and where to find it: the entry only suppresses a re-send
+  // while the node naming it is still on our core
+  _recordApprovals(approvals, node) {
+    for (const a of approvals) {
+      const hex = b4a.toString(a.key, 'hex')
+      const sent = this._approvedPending.get(hex)
+      if (sent && sent.weight >= a.weight) continue
+      this._approvedPending.set(hex, { key: node.key, length: node.length, weight: a.weight })
+    }
+  }
+
+  _approvalSent(sent, weight) {
+    if (sent === undefined || sent.weight < weight) return false
+    return b4a.equals(sent.key, this.local.key) && this.local.length >= sent.length
+  }
+
   async _collectApprovals() {
     if (!this.system.promotions.changed && !this._approvalCheck) return null
     if (!this.writers.writable) return null
@@ -1333,15 +1349,11 @@ module.exports = class Autobee extends ReadyResource {
 
     if (!approvals.length) return null
 
-    for (const a of approvals) {
-      this._approvedPending.set(b4a.toString(a.key, 'hex'), a.weight)
-    }
-
     return approvals
 
     async function fetchApproval(key, weight, approvals) {
       const hex = b4a.toString(key, 'hex')
-      if ((this._approvedPending.get(hex) || 0) >= weight) return
+      if (this._approvalSent(this._approvedPending.get(hex), weight)) return
       const [target, hint] = await Promise.all([this.system.get(key), this.system.grantHint(key)])
       if (!target || target.isRemoved) return
       if (hint && hint.weight >= weight) return
@@ -1667,6 +1679,7 @@ module.exports = class Autobee extends ReadyResource {
     }
 
     const last = batch[batch.length - 1]
+    if (approvals !== null) this._recordApprovals(approvals, batch[0])
     let fastForwards = this.stats.fastForwards
 
     await this._bump(false)
@@ -1679,6 +1692,12 @@ module.exports = class Autobee extends ReadyResource {
     ) {
       fastForwards = this.stats.fastForwards
       await this._bump(false)
+    }
+
+    if (last.refused) {
+      // the scan is owed again: the run that would have carried it is gone
+      this._approvalCheck = true
+      throw new Error('Append refused')
     }
   }
 
