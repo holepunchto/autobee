@@ -1207,6 +1207,7 @@ test('untrusted-writers - a deferred tip decides again after a restore', async f
   const hints = []
   writers.auto = auto
   writers.active = new Map()
+  writers.exemptions = new Map()
   writers.pending = []
   writers.fastForwards = new Map()
   writers.moving = null
@@ -1280,7 +1281,7 @@ test('untrusted-writers - a deferred tip decides again after a restore', async f
   trustedHead = headKey
   auto.trusted.resume()
 
-  await writers.moved()
+  writers.onTrustResumed()
 
   await waitFor(() => hints.length === 1)
   await waitFor(() => lookups.length === 3)
@@ -1293,16 +1294,16 @@ test('untrusted-writers - a deferred tip decides again after a restore', async f
   t.is(fetches, 2, 'the retry reused both decoded tips, no refetch or append')
   t.is(denied.deferred, false, 'a stable denial is cleared')
 
-  // a moved retry can itself be invalidated by a later restore that finishes
-  // after its move walked the writers: it must decide again from the decoded
+  // a resumed retry can itself be invalidated by a later restore that finishes
+  // after that resume walked the writers: it must decide again from the decoded
   // tip instead of waiting for a tick that may never come
   const late = addWriter(crypto.keyPair().publicKey, lateHead, true)
   blockedHead = lateHead
   late.deferred = true
 
-  await writers.moved()
+  writers.onTrustResumed()
 
-  t.is(lookups.length, 4, 'the marked tip was retried by the move')
+  t.is(lookups.length, 4, 'the marked tip was retried by the resume')
   t.ok(releaseLookup !== null, 'its lookup is in flight')
 
   // the restore completes and its move walks the writers while the retry is out
@@ -1310,9 +1311,9 @@ test('untrusted-writers - a deferred tip decides again after a restore', async f
   auto._workingView.view = lateView
   trustedHead = lateHead
   auto.trusted.resume()
-  await writers.moved()
+  writers.onTrustResumed()
 
-  t.is(lookups.length, 4, 'the move has nothing to retry behind the in-flight lookup')
+  t.is(lookups.length, 4, 'the resume has nothing to retry behind the in-flight lookup')
 
   // the stale answer lands after that move: it cannot decide, and retries now
   releaseLookup(true)
@@ -1324,8 +1325,8 @@ test('untrusted-writers - a deferred tip decides again after a restore', async f
   t.is(late.fastForward, hints[1], 'from the tip already decoded')
   t.is(fetches, 2, 'no refetch for the late retry')
 
-  // settled results are final: a move has nothing left to retry
-  await writers.moved()
+  // settled results are final: a resume has nothing left to retry
+  writers.onTrustResumed()
 
   t.is(granted.deferred, false, 'a granted tip is settled')
   t.is(denied.deferred, false, 'a stable denial is settled')
