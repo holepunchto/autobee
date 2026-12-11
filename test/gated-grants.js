@@ -575,3 +575,25 @@ test('gated grants - a refused run does not count as an approval sent', async fu
   const approval = last.approvals && last.approvals.find((a) => b4a.equals(a.key, b.local.key))
   t.ok(approval, 'the approval was carried by the run that landed')
 })
+
+test('gated grants - the notes we keep are bounded per room', async function (t) {
+  const auto = await create(t)
+  await auto.append(encode({ init: true }))
+
+  const node = { key: auto.local.key, length: auto.local.length }
+
+  // a note whose node is not on our core is dropped on sight
+  auto._approvedPending.set('stale', { key: b4a.alloc(32), length: 1, weight: 1 })
+
+  let last = null
+  for (let i = 0; i < 2000; i++) {
+    const key = b4a.alloc(32)
+    key.writeUInt32BE(i)
+    last = b4a.toString(key, 'hex')
+    auto._recordApprovals([{ key, weight: 1 }], node)
+  }
+
+  t.ok(auto._approvedPending.size <= 1024, 'the map stayed within the bound')
+  t.absent(auto._approvedPending.has('stale'), 'an unbacked note was swept')
+  t.ok(auto._approvedPending.has(last), 'the newest note survived')
+})

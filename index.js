@@ -32,6 +32,10 @@ const migrations = require('./lib/migrations.js')
 
 const EMPTY_HEAD = { length: 0, key: null }
 const DEFAULT_ACK_THRESHOLD = 32
+
+// notes of approvals we emitted, per room: dropping one early only costs a
+// re-send that the grant hint then filters, so the bound is free to be crude
+const MAX_PENDING_APPROVALS = 1024
 const INTERRUPT = new Error('Apply interrupted')
 
 module.exports = class Autobee extends ReadyResource {
@@ -1307,11 +1311,29 @@ module.exports = class Autobee extends ReadyResource {
       if (sent && sent.weight >= a.weight) continue
       this._approvedPending.set(hex, { key: node.key, length: node.length, weight: a.weight })
     }
+
+    if (this._approvedPending.size > MAX_PENDING_APPROVALS) this._sweepApprovals()
   }
 
   _approvalSent(sent, weight) {
     if (sent === undefined || sent.weight < weight) return false
+    return this._approvalBacked(sent)
+  }
+
+  _approvalBacked(sent) {
     return b4a.equals(sent.key, this.local.key) && this.local.length >= sent.length
+  }
+
+  _sweepApprovals() {
+    for (const [hex, sent] of this._approvedPending) {
+      if (!this._approvalBacked(sent)) this._approvedPending.delete(hex)
+    }
+
+    // Map order is insertion order, so this drops the oldest notes first
+    for (const hex of this._approvedPending.keys()) {
+      if (this._approvedPending.size <= MAX_PENDING_APPROVALS) break
+      this._approvedPending.delete(hex)
+    }
   }
 
   async _collectApprovals() {
