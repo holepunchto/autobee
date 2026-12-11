@@ -1528,8 +1528,8 @@ module.exports = class Autobee extends ReadyResource {
   async _storeBoot() {
     const proms = []
 
-    // a hint still waiting on its admission would be lost by a restart
-    if (!this._hasUnappliedWriters() && !this.writers.hasPendingAdmissions()) {
+    // a hint still waiting on its exemption would be lost by a restart
+    if (!this._hasUnappliedWriters() && !this.writers.hasPendingExemptions()) {
       this._storedPreviousDrain = this.previousDrain
     }
 

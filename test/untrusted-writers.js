@@ -527,7 +527,7 @@ test('untrusted-writers - a trusted key is admitted through the ordinary writer 
     return false
   }
 
-  const admissions = trackAdmissions(auto.writers)
+  const exemptions = trackExemptions(auto.writers)
 
   // two hints for the trusted key while its check is in flight, and one refused
   auto.writers.wakeup(candidate, 2)
@@ -539,11 +539,11 @@ test('untrusted-writers - a trusted key is admitted through the ordinary writer 
   t.is(auto.writers.get(refused), null, 'a refused key adds no writer')
 
   resolveRefused(false)
-  await Promise.all(admissions.get(b4a.toHex(refused)))
+  await Promise.all(exemptions.get(b4a.toHex(refused)))
   t.is(auto.writers.get(refused), null, 'a negative answer leaves it out')
 
   resolveCandidate(true)
-  await Promise.all(admissions.get(b4a.toHex(candidate)))
+  await Promise.all(exemptions.get(b4a.toHex(candidate)))
 
   const writer = auto.writers.get(candidate)
   t.ok(writer, 'the positive answer admitted a writer')
@@ -578,14 +578,14 @@ test('untrusted-writers - a trust check released after close opens nothing', asy
     return new Promise((resolve) => (resolveCandidate = resolve))
   }
 
-  const admissions = trackAdmissions(auto.writers)
+  const exemptions = trackExemptions(auto.writers)
 
   auto.writers.wakeup(candidate, 1)
   await candidateCheck
 
   await auto.close()
   resolveCandidate(true)
-  await Promise.all(admissions.get(b4a.toHex(candidate)))
+  await Promise.all(exemptions.get(b4a.toHex(candidate)))
 
   t.absent(auto.writers.get(candidate), 'the closed instance opened no writer')
   t.absent(auto.writers.fastForwards.get(b4a.toHex(candidate)), 'and kept no candidate')
@@ -639,14 +639,14 @@ test('untrusted-writers - a refused wakeup during a local handoff keeps the inco
     return new Promise((resolve) => (resolveCandidate = resolve))
   }
 
-  const admissions = trackAdmissions(auto.writers)
+  const exemptions = trackExemptions(auto.writers)
 
   // an untrusted peer's hint for our incoming core is refused, then trusted
   auto.writers.wakeup(core.key, 7)
   await candidateCheck
 
   resolveCandidate(true)
-  await Promise.all(admissions.get(b4a.toHex(core.key)))
+  await Promise.all(exemptions.get(b4a.toHex(core.key)))
 
   t.absent(auto.writers.get(core.key), 'no replacement remote writer was created while we rotate')
 
@@ -702,7 +702,7 @@ test('untrusted-writers - an invalidated answer asks the restored view again', a
     'the restored view decided again'
   )
   await t.execution(
-    waitFor(() => auto.writers.admissions.size === 0),
+    waitFor(() => auto.writers.exemptions.size === 0),
     'the record settled'
   )
 
@@ -741,7 +741,7 @@ test('untrusted-writers - an answer during a restore is kept for the restored vi
     return true
   }
 
-  const admissions = trackAdmissions(auto.writers)
+  const exemptions = trackExemptions(auto.writers)
 
   auto.writers.wakeup(candidate, 3)
   await lookupStarted
@@ -750,10 +750,10 @@ test('untrusted-writers - an answer during a restore is kept for the restored vi
   release(true)
 
   // the paused answer settles without asking anything further
-  await Promise.all(admissions.get(b4a.toHex(candidate)))
+  await Promise.all(exemptions.get(b4a.toHex(candidate)))
 
   t.is(calls, 1, 'the paused interval asked nothing')
-  t.is(auto.writers.admissions.size, 1, 'the hint is kept')
+  t.is(auto.writers.exemptions.size, 1, 'the hint is kept')
   t.absent(auto.writers.get(candidate), 'the paused positive did not admit')
 
   auto.trusted.resume()
@@ -766,7 +766,7 @@ test('untrusted-writers - an answer during a restore is kept for the restored vi
 
   t.is(calls, 2, 'the restored view decided again')
   t.is(auto.writers.get(candidate).announcedLength, 3, 'the kept hint kept its length')
-  t.is(auto.writers.admissions.size, 0, 'the record settled')
+  t.is(auto.writers.exemptions.size, 0, 'the record settled')
 
   // a hint that only ever sees the pause is not asked at all, so a resume
   // before the move cannot mistake the paused denial for a stable one
@@ -774,7 +774,7 @@ test('untrusted-writers - an answer during a restore is kept for the restored vi
   auto.writers.wakeup(late, 4)
 
   t.is(calls, 2, 'no lookup started while paused')
-  t.is(auto.writers.admissions.size, 1, 'the paused hint waits')
+  t.is(auto.writers.exemptions.size, 1, 'the paused hint waits')
 
   auto.trusted.resume()
   await auto.writers.moved()
@@ -787,10 +787,10 @@ test('untrusted-writers - an answer during a restore is kept for the restored vi
   const settled = auto.writers.get(late)
   t.is(calls, 3, 'the restored view decided')
   t.is(settled && settled.announcedLength, 4, 'at its length')
-  t.is(auto.writers.admissions.size, 0, 'the paused record settled')
+  t.is(auto.writers.exemptions.size, 0, 'the paused record settled')
 })
 
-test('untrusted-writers - cap-refused admissions are bounded and coalesced', async function (t) {
+test('untrusted-writers - cap-refused exemptions are bounded and coalesced', async function (t) {
   const keys = randomWriters(3)
 
   const auto = await create(t, { isTrusted: () => false })
@@ -798,7 +798,7 @@ test('untrusted-writers - cap-refused admissions are bounded and coalesced', asy
   await auto.update()
 
   auto.writers.maxUntrustedWriters = 0
-  auto.writers.maxAdmissions = 2
+  auto.writers.maxExemptions = 2
 
   const calls = []
   const lookups = new Map()
@@ -819,16 +819,16 @@ test('untrusted-writers - cap-refused admissions are bounded and coalesced', asy
   auto.writers.wakeup(keys[2], 2)
 
   t.is(calls.length, 2, 'the duplicate and the hint past the budget started no lookup')
-  t.is(auto.writers.admissions.size, 2, 'the budget bounds the held hints')
+  t.is(auto.writers.exemptions.size, 2, 'the budget bounds the held hints')
 
   // the stalled hooks are not waited on by a drain
   await auto.update()
-  t.pass('a stalled admission does not block the drain')
+  t.pass('a stalled exemption does not block the drain')
 
   // a definite negative frees a slot and is not asked again
   lookups.get(second).resolve(false)
   await t.execution(
-    waitFor(() => auto.writers.admissions.size === 1),
+    waitFor(() => auto.writers.exemptions.size === 1),
     'the negative freed a slot'
   )
   t.is(calls.length, 2, 'a stable negative was not retried')
@@ -842,7 +842,7 @@ test('untrusted-writers - cap-refused admissions are bounded and coalesced', asy
   // a throwing hook frees its slot too
   lookups.get(third).reject(new Error('hook refused'))
   await t.execution(
-    waitFor(() => auto.writers.admissions.size === 1),
+    waitFor(() => auto.writers.exemptions.size === 1),
     'the throwing hook freed a slot'
   )
 
@@ -855,7 +855,7 @@ test('untrusted-writers - cap-refused admissions are bounded and coalesced', asy
   lookups.get(first).resolve(true)
   lookups.get(third).resolve(true)
   await t.execution(
-    waitFor(() => auto.writers.admissions.size === 0),
+    waitFor(() => auto.writers.exemptions.size === 0),
     'every record settled'
   )
 
@@ -868,7 +868,7 @@ test('untrusted-writers - cap-refused admissions are bounded and coalesced', asy
   t.is(c.announcedLength, 2, 'and kept its length')
 })
 
-test('untrusted-writers - a full budget evicts the least recently hinted idle admission', async function (t) {
+test('untrusted-writers - a full budget evicts the least recently hinted idle exemption', async function (t) {
   const [stalled, renewed, idle, fresh] = randomWriters(4)
   const hex = b4a.toHex
 
@@ -877,7 +877,7 @@ test('untrusted-writers - a full budget evicts the least recently hinted idle ad
   await auto.update()
 
   auto.writers.maxUntrustedWriters = 0
-  auto.writers.maxAdmissions = 3
+  auto.writers.maxExemptions = 3
 
   let release = null
   let started = null
@@ -898,34 +898,34 @@ test('untrusted-writers - a full budget evicts the least recently hinted idle ad
   auto.writers.wakeup(renewed, 5)
   auto.writers.wakeup(idle, 2)
 
-  t.is(auto.writers.admissions.size, 3, 'the budget is full')
+  t.is(auto.writers.exemptions.size, 3, 'the budget is full')
 
   // a repeat at a smaller length keeps the record and its greatest length,
   // but makes it the most recently hinted one
   auto.writers.wakeup(renewed, 1)
   auto.writers.wakeup(fresh, 4)
 
-  const admissions = auto.writers.admissions
-  const renewedRecord = admissions.get(hex(renewed))
-  const freshRecord = admissions.get(hex(fresh))
+  const exemptions = auto.writers.exemptions
+  const renewedRecord = exemptions.get(hex(renewed))
+  const freshRecord = exemptions.get(hex(fresh))
 
-  t.ok(admissions.has(hex(stalled)), 'the outstanding lookup kept its slot')
-  t.ok(admissions.has(hex(renewed)), 'the repeated hint kept its slot')
-  t.absent(admissions.has(hex(idle)), 'the least recently hinted idle record was evicted')
-  t.ok(admissions.has(hex(fresh)), 'the new hint took the freed slot')
-  t.is(admissions.size, 3, 'the budget still bounds the held hints')
+  t.ok(exemptions.has(hex(stalled)), 'the outstanding lookup kept its slot')
+  t.ok(exemptions.has(hex(renewed)), 'the repeated hint kept its slot')
+  t.absent(exemptions.has(hex(idle)), 'the least recently hinted idle record was evicted')
+  t.ok(exemptions.has(hex(fresh)), 'the new hint took the freed slot')
+  t.is(exemptions.size, 3, 'the budget still bounds the held hints')
   t.is(renewedRecord && renewedRecord.length, 5, 'the repeated hint kept the greatest length')
   t.is(freshRecord && freshRecord.length, 4, 'the new hint kept its length')
 
   // the stalled answer lands on the view its record was asked against before
   release(false)
   await t.execution(
-    waitFor(() => admissions.get(hex(stalled)).inflight === false),
+    waitFor(() => exemptions.get(hex(stalled)).inflight === false),
     'the stalled lookup settled'
   )
 })
 
-test('untrusted-writers - a pinned hint is not stranded behind stalled admissions', async function (t) {
+test('untrusted-writers - a pinned hint is not stranded behind stalled exemptions', async function (t) {
   const [blocked, alsoBlocked, pinned, idle] = randomWriters(4)
 
   const auto = await create(t, { isTrusted: () => false })
@@ -933,7 +933,7 @@ test('untrusted-writers - a pinned hint is not stranded behind stalled admission
   await auto.update()
 
   auto.writers.maxUntrustedWriters = 0
-  auto.writers.maxAdmissions = 2
+  auto.writers.maxExemptions = 2
 
   const waiting = new Set([b4a.toHex(blocked), b4a.toHex(alsoBlocked)])
   const lookups = new Map()
@@ -954,7 +954,7 @@ test('untrusted-writers - a pinned hint is not stranded behind stalled admission
     'the blocking lookups started'
   )
 
-  t.is(auto.writers.admissions.size, 2, 'the budget is full')
+  t.is(auto.writers.exemptions.size, 2, 'the budget is full')
 
   // a new key the host pins needs neither lookup nor slot
   auto.trusted.pin(pinned)
@@ -964,7 +964,7 @@ test('untrusted-writers - a pinned hint is not stranded behind stalled admission
   t.ok(writer, 'the pinned hint was admitted')
   t.is(writer.announcedLength, 2, 'at its hinted length')
   t.is(calls, 2, 'and needed no view lookup')
-  t.is(auto.writers.admissions.size, 2, 'nor an admission slot')
+  t.is(auto.writers.exemptions.size, 2, 'nor an exemption slot')
 
   // a pin that lands while its own hint waits decides that record too
   auto.trusted.pin(alsoBlocked)
@@ -974,12 +974,12 @@ test('untrusted-writers - a pinned hint is not stranded behind stalled admission
   t.ok(kept, 'the kept hint was admitted once its author was pinned')
   t.is(kept.announcedLength, 3, 'with the greatest length')
   t.is(calls, 2, 'still without a further lookup')
-  t.is(auto.writers.admissions.size, 2, 'the outstanding lookup still counts')
+  t.is(auto.writers.exemptions.size, 2, 'the outstanding lookup still counts')
 
   // its old answer releases the slot without deciding the pinned key again
   lookups.get(b4a.toHex(alsoBlocked))(false)
   await t.execution(
-    waitFor(() => auto.writers.admissions.size === 1),
+    waitFor(() => auto.writers.exemptions.size === 1),
     'the settled lookup released its slot'
   )
 
@@ -992,7 +992,7 @@ test('untrusted-writers - a pinned hint is not stranded behind stalled admission
   auto.trusted.pause()
   auto.writers.wakeup(idle, 1)
 
-  t.is(auto.writers.admissions.size, 2, 'the paused hint holds a slot')
+  t.is(auto.writers.exemptions.size, 2, 'the paused hint holds a slot')
 
   auto.trusted.resume()
   auto.trusted.pin(idle)
@@ -1001,7 +1001,7 @@ test('untrusted-writers - a pinned hint is not stranded behind stalled admission
   const promoted = auto.writers.get(idle)
   t.ok(promoted, 'the pinned idle record was admitted')
   t.is(promoted && promoted.announcedLength, 4, 'at the greatest length')
-  t.is(auto.writers.admissions.size, 1, 'and its idle slot was dropped')
+  t.is(auto.writers.exemptions.size, 1, 'and its idle slot was dropped')
   t.is(calls, 2, 'without a view lookup')
 })
 
@@ -1010,7 +1010,7 @@ async function storedDrain(auto) {
   return buf === null ? 0 : encoding.decodePreviousDrain(buf)
 }
 
-test('untrusted-writers - the boot cursor does not pass an unresolved admission', async function (t) {
+test('untrusted-writers - the boot cursor does not pass an unresolved exemption', async function (t) {
   const key = crypto.keyPair().publicKey
 
   let resolveLookup = null
@@ -1029,7 +1029,7 @@ test('untrusted-writers - the boot cursor does not pass an unresolved admission'
   await auto.update()
 
   auto.writers.maxUntrustedWriters = 0
-  auto.writers.maxAdmissions = 1
+  auto.writers.maxExemptions = 1
 
   auto.previousDrain = 1000
   await auto._storeBoot()
@@ -1040,9 +1040,9 @@ test('untrusted-writers - the boot cursor does not pass an unresolved admission'
 
   auto.previousDrain = 2000
   await auto._storeBoot()
-  t.is(await storedDrain(auto), 1000, 'an unresolved admission holds the cursor')
+  t.is(await storedDrain(auto), 1000, 'an unresolved exemption holds the cursor')
 
-  // capacity frees while the admission waits: an ordinary hint now tracks the
+  // capacity frees while the exemption waits: an ordinary hint now tracks the
   // writer, so its announce cannot be the bump that releases the cursor
   auto.writers.maxUntrustedWriters = 2
   auto.writers.wakeup(key, 3)
@@ -1056,7 +1056,7 @@ test('untrusted-writers - the boot cursor does not pass an unresolved admission'
     waitFor(async () => (await storedDrain(auto)) === 2000),
     'the cursor advanced'
   )
-  t.pass('the settled admission lets the cursor advance')
+  t.pass('the settled exemption lets the cursor advance')
 })
 
 test('untrusted-writers - the boot cursor waits for an admitted writer to open', async function (t) {
@@ -1084,11 +1084,11 @@ test('untrusted-writers - the boot cursor waits for an admitted writer to open',
   t.is(await storedDrain(auto), 4000, 'the closed writer lets the cursor advance')
 })
 
-function trackAdmissions(writers) {
+function trackExemptions(writers) {
   const pending = new Map()
-  const admit = writers._admitTrusted.bind(writers)
+  const admit = writers._runExemption.bind(writers)
 
-  writers._admitTrusted = (record) => {
+  writers._runExemption = (record) => {
     const promise = admit(record)
     const hex = b4a.toHex(record.key)
     if (!pending.has(hex)) pending.set(hex, [])
