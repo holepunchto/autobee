@@ -604,6 +604,12 @@ test('remap scenarios - a zero length core fails the remap until the next landin
   leave()
   await rounds([b, c], 20)
   t.ok(b.system.flushes - a.system.flushes > WriterFastForward.MIN_GAP, 'far ahead')
+
+  // catching up may cost one hop or two, so the COUNT of landings is timing-
+  // dependent - what must hold is that none of them is how a reaches the new
+  // generation, that is still its own remap
+  const landings = []
+  a.on('move-to', () => landings.push(a.system.version))
   join()
 
   t.ok(await until([a, b, c], () => a.stats.fastForwards > 0), 'a landed on the old head')
@@ -612,7 +618,10 @@ test('remap scenarios - a zero length core fails the remap until the next landin
 
   t.ok(await landed([a, b, c]), 'every peer is on the remapped generation')
   t.ok(a.remapped)
-  t.is(a.stats.fastForwards, 1)
+  t.ok(
+    landings.every((v) => v < MAPPED_AUTOBEE_VERSION),
+    'a reached the new generation by its remap, never by a landing'
+  )
   for (const peer of [b, c]) t.is(peer.stats.fastForwards, 1, 'landed on the writer')
   t.ok(await same(a, b, c), 'the views agree')
 })
@@ -904,7 +913,8 @@ test('remap scenarios - without recovery peers configured the remap fails and ff
   t.is(a.auto.system.flushes, b.auto.system.flushes)
   t.ok(await until(autos, () => a.auto._remapFailed), 'the landing tried again, the same way')
   t.absent(a.auto._remapper)
-  t.is(warnings.length, 2)
+  // said once per landing - how many landings it took to catch up is timing
+  t.is(warnings.length, a.auto.stats.fastForwards + 1, 'and not once per drain')
 
   // and a keeps up from there
   await rounds([b.auto, c.auto], 3, [a.auto])
