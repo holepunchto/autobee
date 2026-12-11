@@ -124,17 +124,141 @@ await db.append(Buffer.from('hello'))
 await db.append([buf1, buf2, buf3])
 ```
 
-Optionally pass `{ optimistic: true }` to write without waiting to be a confirmed writer.
+`append` is shorthand for a single-use batch: it buffers the values in order,
+flushes them as one multi-value append, then closes the batch. It resolves to
+`undefined`. Every call increments `db.stats.appends` once.
+
+Only strings and Buffers are valid values. `null`, `undefined`, numbers,
+objects and nested arrays are rejected; an invalid element anywhere in an array
+rejects the call without persisting the valid prefix. `[]` is an empty append.
+The same rules apply to `batch.append`.
+
+A non-optimistic append requires a locally confirmed writer
+(`db.writers.writable`). Pass `{ optimistic: true }` to write without waiting
+to be a confirmed writer:
 
 ```js
 await db.append(buf, { optimistic: true })
 ```
 
-An optimistic node always reaches `apply`, whoever wrote it, and is always
-recorded afterwards. `apply` decides what it does: call `host.addWriter` to
-grant the writer, or do nothing to leave it unwritable. An op `apply` does not
+Optimistic writes may use unknown or removed writers, subject to the existing
+reader/apply policy. They do not promise a grant or global acceptance: an
+optimistic node always reaches `apply`, whoever wrote it, and is always
+recorded afterwards, while `apply` decides what it does. An optimistic append
+still has to persist its nodes locally; before the system has any head
+(genesis) an unknown writer cannot emit one, so the call rejects instead of
+resolving before persistence. An op `apply` does not
 accept must be handled in `apply` (ie. ignored) - throwing is a bug, as for any
-other node, and closes the db.
+other node, and closes the db. Rejection or removal is not a rollback: a write
+that already persisted stays persisted.
+
+Buffered values must fit the reader's batch limit: 1024 values normally, or 32
+for an optimistic batch whose writer is not added. Removed and unadded writers
+have different limits. A batch never splits itself to fit.
+
+#### `const batch = db.batch([options])`
+
+Create an exclusive append batch for the local writer. A batch is lazy and
+single-use: nothing is locked until `await batch.ready()` or the first
+`batch.append(value)`. `ready()` resolves to the batch itself and repeated
+readiness shares one acquisition.
+
+```js
+const batch = db.batch()
+
+// buffered in call order, each resolves to its 1-based local writer length
+const first = await batch.append(buf1)
+const second = await batch.append(buf2)
+
+// one multi-value append, then the writer is released for good
+const last = await batch.flush()
+```
+
+`db.batch({ optimistic: true })` allows an unknown or removed writer, with the
+same reader/apply policy and grant caveats as `db.append`. Buffering never
+enqueues: other appends and batches wait FIFO behind it, and implicit acks are
+deferred until it releases. Replication and apply keep running. Buffering does
+not read links, the clock, witnesses or approvals: `flush()` prepares those
+once.
+
+`batch.flush()` freezes the batch and runs once, sharing its result - including
+the first rejection - with any later callers. It writes the buffered values as
+one multi-value batch and resolves to the last 1-based local length, or `null`
+when nothing was buffered. The returned length means the blocks were physically
+persisted on the pinned core. It rejects if validation, permission, preparation
+or the commit fails, if the batch can no longer be persisted, or if the db is
+interrupted or closed. While the reader is still waiting on a link or a later
+round it keeps waiting instead of rejecting work that may still land. An
+untouched empty flush returns `null` without acquiring the writer or requiring
+permission; an empty flush that already started acquiring waits for the
+acquisition and releases it.
+
+`batch.close()` is idempotent and discards anything unflushed. A close before
+the flush has a ready, pinned writer cancels boot, rotation and acquisition
+waits promptly and releases the writer. A queued acquisition's caller is freed
+immediately, but its raw place in the queue stays until the current holder
+releases it, so a later batch cannot jump ahead of the live FIFO order. Once a
+flush has a pinned writer, that flush wins the race and `close()` only waits for
+its settlement (without rethrowing its error). `db.close()` and interrupts can
+still settle it as below.
+
+Once a flushing batch's blocks are physically on disk it records the commit and
+releases the writer, before the `update` hook runs. Persistence is not a success
+shortcut though: a flush that is still pending when `db.close()` or an interrupt
+settles it rejects promptly, even if its blocks already reached the core, and an
+automatic close after a hook or storage failure rejects it with that original
+error. The blocks themselves are retained on disk, not rolled back. Settlement
+happens even while the shared drain is still unwinding, and does not cancel that
+drain or its commit. A batch holds at most the reader batch limit (1024 normally,
+32 for an unadded optimistic writer); appending past it rejects without
+buffering, and a limit that shrinks during preparation rejects before enqueue.
+
+#### Append hooks
+
+The local commit is persisted and the writer released before the `update` hook
+runs. An uncontended hook may therefore buffer the next batch:
+
+```js
+update (view, changes) {
+  // this batch stays buffered; flush it after the hook returns
+  next = db.batch()
+  return next.append(buf)
+}
+```
+
+That `next.append` resolves only while no other appender is queued: it acquires
+the writer the hook's own commit just released.
+
+A hook must not wait for work that the shared drain still has to finish. In a
+contended cycle another appender can take the writer between the commit and the
+hook; the hook then waits for that writer, while the appender's flush waits for
+the drain that is running the hook. Awaiting a batch `flush()` that is already
+in flight, or that otherwise needs this same drain, has the same cycle. A
+pending local-writer rotation also needs the drain, so an acquisition blocked
+behind it must not be awaited from the hook either.
+
+When contention or a pending rotation is possible, schedule the whole
+follow-up - acquisition, append and flush - after the hook returns:
+
+```js
+update (view, changes) {
+  setImmediate(async () => {
+    const next = db.batch()
+    await next.append(buf)
+    await next.flush()
+  })
+}
+```
+
+`db.flush()` is unrelated to a batch flush: it only waits for the boot/online
+guard. On a fresh instance that guard can include the initial online drain, so
+do not await it from a hook that the same drain is running; afterwards it is
+safe. `db.append()` and batch `flush()` calls that need this drain are not.
+Buffering an uncontended `batch.append()` is the supported case;
+do not call `flush()` on that batch from inside the same hook, even when no
+other appender is queued, because it waits for this drain too. A batch
+`flush()` called after the hook returns is fine. Fast-forward hooks may run
+before persistence and have no unconditional acquisition guarantee.
 
 #### `await db.update()`
 
@@ -146,7 +270,9 @@ Wait until the current apply cycle has finished.
 
 #### `await db.flush()`
 
-Wait until all known writers have been fully indexed.
+Wait until the boot/online guard has opened. On a fresh instance that can
+include the initial online drain and its hooks; it does not wait for a later
+drain or for a batch flush.
 
 #### `stream = db.replicate(isInitiator)`
 
