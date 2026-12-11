@@ -1283,16 +1283,34 @@ module.exports = class Autobee extends ReadyResource {
     }
   }
 
+  // take the scan hints synchronously, before any read: a change raised while
+  // the scan runs stays set for the next round instead of being consumed behind it
+  _takeApprovalHints() {
+    const hints = { changed: this.system.promotions.changed, check: this._approvalCheck }
+    this.system.promotions.changed = false
+    this._approvalCheck = false
+    return hints
+  }
+
+  _rearmApprovalHints(hints) {
+    if (hints === null) return
+    if (hints.changed) this.system.promotions.changed = true
+    if (hints.check) this._approvalCheck = true
+  }
+
   async _collectApprovals() {
     if (!this.system.promotions.changed && !this._approvalCheck) return null
     if (!this.writers.writable) return null
 
+    const hints = this._takeApprovalHints()
+
     const standing = await this._standing()
-    if (standing <= 0) return null
+    if (standing <= 0) {
+      this._rearmApprovalHints(hints)
+      return null
+    }
 
-    this.system.promotions.changed = false
-    this._approvalCheck = false
-
+    // nothing this standing can serve is the quiet state: leave it consumed
     if (!this._pendingWork(standing)) return null
 
     const approvals = []
@@ -1309,6 +1327,7 @@ module.exports = class Autobee extends ReadyResource {
       await Promise.all(approving)
     } catch (err) {
       if (this._interrupting) return null
+      this._rearmApprovalHints(hints)
       throw err
     }
 
