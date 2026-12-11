@@ -505,6 +505,12 @@ module.exports = class Autobee extends ReadyResource {
     return new ApplyView(bee, this)
   }
 
+  // a stable read of the working view: the live one is moved in place under a
+  // caller that holds it, and closing this one tears down the reads it started
+  openWorkingView({ timeout } = {}) {
+    return new ApplyView(this._workingBee.snapshot({ timeout }), this)
+  }
+
   openCore(key) {
     const encryption = this.encryptionKey ? new WriterEncryption(this) : null
     const group = this.wakeupCapability ? this.wakeupCapability.discoveryKey : null
@@ -1532,8 +1538,9 @@ module.exports = class Autobee extends ReadyResource {
 
   _hasUnappliedWriters() {
     for (const w of this.writers.active.values()) {
-      if (w === this.writers.localWriter || w.isFrozen || w.core === null) continue
-      if (w.length < w.core.length) return true
+      if (w === this.writers.localWriter || w.isFrozen) continue
+      // tracked but not opened yet: nothing has been read from it, so it counts
+      if (w.core === null || w.length < w.core.length) return true
     }
 
     return false
@@ -1542,7 +1549,8 @@ module.exports = class Autobee extends ReadyResource {
   async _storeBoot() {
     const proms = []
 
-    if (!this._hasUnappliedWriters()) {
+    // a hint still waiting on its exemption would be lost by a restart
+    if (!this._hasUnappliedWriters() && !this.writers.hasPendingExemptions()) {
       this._storedPreviousDrain = this.previousDrain
     }
 
@@ -1718,6 +1726,9 @@ module.exports = class Autobee extends ReadyResource {
 
     const { head, version } = ff.inflated
 
+    // the exact oplog coordinate, before the landing cleans its candidate up
+    const reached = { key: ff.key, length: ff.inflated.length }
+
     const isRemap =
       this.system.version < MAPPED_AUTOBEE_VERSION && version >= MAPPED_AUTOBEE_VERSION
 
@@ -1763,6 +1774,8 @@ module.exports = class Autobee extends ReadyResource {
     await this._applyWakeupHints()
 
     await this.writers.fastForwarded(ff)
+
+    this._wakeup.announceReached(reached.key, reached.length)
 
     // we moved, so ask our peers to tell us their heads again
     this._requestWakeup()

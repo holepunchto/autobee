@@ -321,17 +321,29 @@ test('remap landing - an old head lands during phase one and restarts it', async
   // meanwhile a runs far ahead on the old generation
   let a = open(t, dirs.a, null, { previous: true })
   await a.auto.ready()
+  const length = a.auto.local.length
   for (let i = 0; i < 20; i++) await a.auto.append(encode({ busy: i }))
   await a.auto.update()
   t.ok(a.auto.system.flushes - b.auto.system.flushes > WriterFastForward.MIN_GAP, 'far ahead')
   await a.auto.close()
   await a.store.close()
 
+  // a full copy is the recovery peer that turns up after the landing
   const blind = await mirror(t, dirs.a)
 
   a = open(t, dirs.a, null, { previous: true })
   await a.auto.ready()
+
+  // a is missing the first block it appended, so b cannot replay the far head:
+  // the system head and the view it names are still served whole
+  const core = a.store.get({ key: a.auto.local.key, active: false })
+  await core.ready()
+  await core.clear(length, length + 1)
+  await core.close()
+
   connect(t, a.store, b.store)
+
+  const epoch = remapper.epoch
 
   t.ok(
     await until([a.auto, b.auto], () => b.auto.stats.fastForwards > 0),
@@ -342,6 +354,7 @@ test('remap landing - an old head lands during phase one and restarts it', async
   t.is(b.auto._remapper, remapper, 'the remap is the same one')
   t.absent(remapper.destroyed)
   t.absent(remapper.cancelled, 'and was restarted')
+  t.is(remapper.epoch, epoch + 1, 'the landing cancelled and restarted it')
   t.absent(b.auto._remapFailed)
 
   // a recovery peer turns up: phase one runs from the head it landed on

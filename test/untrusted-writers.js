@@ -2,6 +2,7 @@ const test = require('brittle')
 const crypto = require('hypercore-crypto')
 const ID = require('hypercore-id-encoding')
 const b4a = require('b4a')
+const encoding = require('../lib/encoding.js')
 const {
   create,
   replicate,
@@ -497,6 +498,560 @@ test('untrusted-writers - an undo restores the view before trust resumes', async
   t.is(updates, 1, 'the empty root moved once')
 })
 
+test('untrusted-writers - a trusted key is admitted through the ordinary writer at the cap', async function (t) {
+  const candidate = crypto.keyPair().publicKey
+  const refused = crypto.keyPair().publicKey
+
+  const auto = await create(t, { isTrusted: () => false })
+  await auto.append(encode({ init: true }))
+  await auto.update()
+
+  auto.writers.maxUntrustedWriters = 0
+
+  let resolveCandidate = null
+  let resolveRefused = null
+  let candidateStarted = null
+  let refusedStarted = null
+  const candidateCheck = new Promise((resolve) => (candidateStarted = resolve))
+  const refusedCheck = new Promise((resolve) => (refusedStarted = resolve))
+
+  auto.trusted.hooks.isTrusted = (key) => {
+    if (b4a.equals(key, candidate)) {
+      candidateStarted()
+      return new Promise((resolve) => (resolveCandidate = resolve))
+    }
+    if (b4a.equals(key, refused)) {
+      refusedStarted()
+      return new Promise((resolve) => (resolveRefused = resolve))
+    }
+    return false
+  }
+
+  const exemptions = trackExemptions(auto.writers)
+
+  // two hints for the trusted key while its check is in flight, and one refused
+  auto.writers.wakeup(candidate, 2)
+  auto.writers.wakeup(candidate, 5)
+  auto.writers.wakeup(refused, 1)
+
+  await Promise.all([candidateCheck, refusedCheck])
+  t.is(auto.writers.get(candidate), null, 'the unresolved key adds no writer')
+  t.is(auto.writers.get(refused), null, 'a refused key adds no writer')
+
+  resolveRefused(false)
+  await Promise.all(exemptions.get(b4a.toHex(refused)))
+  t.is(auto.writers.get(refused), null, 'a negative answer leaves it out')
+
+  resolveCandidate(true)
+  await Promise.all(exemptions.get(b4a.toHex(candidate)))
+
+  const writer = auto.writers.get(candidate)
+  t.ok(writer, 'the positive answer admitted a writer')
+  t.is(writer.announcedLength, 5, 'the greatest of the two announced lengths was delivered')
+  t.is(
+    auto.writers.active.get(b4a.toHex(candidate)),
+    writer,
+    'it is the one ordinary writer for the key'
+  )
+  t.absent(
+    auto.writers.fastForwards.get(b4a.toHex(candidate)),
+    'no fast-forward candidate was added'
+  )
+})
+
+test('untrusted-writers - a trust check released after close opens nothing', async function (t) {
+  const candidate = crypto.keyPair().publicKey
+
+  const auto = await create(t, { isTrusted: () => false })
+  await auto.append(encode({ init: true }))
+  await auto.update()
+
+  auto.writers.maxUntrustedWriters = 0
+
+  let resolveCandidate = null
+  let candidateStarted = null
+  const candidateCheck = new Promise((resolve) => (candidateStarted = resolve))
+
+  auto.trusted.hooks.isTrusted = (key) => {
+    if (!b4a.equals(key, candidate)) return false
+    candidateStarted()
+    return new Promise((resolve) => (resolveCandidate = resolve))
+  }
+
+  const exemptions = trackExemptions(auto.writers)
+
+  auto.writers.wakeup(candidate, 1)
+  await candidateCheck
+
+  await auto.close()
+  resolveCandidate(true)
+  await Promise.all(exemptions.get(b4a.toHex(candidate)))
+
+  t.absent(auto.writers.get(candidate), 'the closed instance opened no writer')
+  t.absent(auto.writers.fastForwards.get(b4a.toHex(candidate)), 'and kept no candidate')
+})
+
+test('untrusted-writers - a refused wakeup during a local handoff keeps the incoming core ours', async function (t) {
+  const auto = await create(t, { isTrusted: () => false })
+  await auto.append(encode({ init: true }))
+  await auto.update()
+
+  const core = auto.store.get({ name: 'rotate-target' })
+  await core.ready()
+
+  // a remote owner already tracks the incoming key, as if hinted before the rotation
+  const remote = auto.writers.add(core.key)
+
+  // no gc while the handoff is held open
+  auto.writers.refresh = () => Promise.resolve()
+
+  // pause the handoff exactly where it waits for that remote owner to close
+  let releaseHandoff = null
+  let handoffStarted = null
+  const handoff = new Promise((resolve) => (handoffStarted = resolve))
+  const remoteClose = remote.close.bind(remote)
+  remote.close = async () => {
+    const closing = remoteClose()
+    handoffStarted()
+    await new Promise((resolve) => (releaseHandoff = resolve))
+    await closing
+  }
+
+  const rotated = new Promise((resolve) => auto.once('rotate-local-writer', resolve))
+  const setting = auto.setLocal(core.key)
+  await handoff
+
+  t.ok(
+    b4a.equals(auto.local.key, core.key),
+    'the incoming core is authoritative before the handoff'
+  )
+  t.absent(auto.writers.get(core.key), 'the remote owner left the table')
+
+  auto.writers.maxUntrustedWriters = 0
+
+  let resolveCandidate = null
+  let candidateStarted = null
+  const candidateCheck = new Promise((resolve) => (candidateStarted = resolve))
+
+  auto.trusted.hooks.isTrusted = (key) => {
+    if (!b4a.equals(key, core.key)) return false
+    candidateStarted()
+    return new Promise((resolve) => (resolveCandidate = resolve))
+  }
+
+  const exemptions = trackExemptions(auto.writers)
+
+  // an untrusted peer's hint for our incoming core is refused, then trusted
+  auto.writers.wakeup(core.key, 7)
+  await candidateCheck
+
+  resolveCandidate(true)
+  await Promise.all(exemptions.get(b4a.toHex(core.key)))
+
+  t.absent(auto.writers.get(core.key), 'no replacement remote writer was created while we rotate')
+
+  releaseHandoff()
+  await setting
+  await rotated
+
+  const local = auto.writers.localWriter
+  t.ok(b4a.equals(local.key, core.key), 'the handoff adopted our incoming core')
+  t.is(local.announcedLength, 0, 'and no peer demand was recorded on it')
+  t.is(auto.writers.active.get(b4a.toHex(core.key)), local, 'exactly one writer tracks it')
+})
+
+test('untrusted-writers - an invalidated answer asks the restored view again', async function (t) {
+  const candidate = crypto.keyPair().publicKey
+
+  const auto = await create(t, { isTrusted: () => false })
+  await auto.append(encode({ init: true }))
+  await auto.update()
+
+  auto.writers.maxUntrustedWriters = 0
+
+  let calls = 0
+  let resolveCandidate = null
+  let candidateStarted = null
+  const candidateCheck = new Promise((resolve) => (candidateStarted = resolve))
+
+  auto.trusted.hooks.isTrusted = (key) => {
+    if (!b4a.equals(key, candidate)) return false
+
+    calls++
+
+    if (calls === 1) {
+      candidateStarted()
+      return new Promise((resolve) => (resolveCandidate = resolve))
+    }
+
+    // the restored view gives a definite answer instead of hanging a second call
+    return false
+  }
+
+  auto.writers.wakeup(candidate, 3)
+  await candidateCheck
+
+  // what a landing does to the view: the epoch moves before the answer lands
+  auto.trusted.pause({ keepCached: true })
+  auto.trusted.resume()
+
+  resolveCandidate(true)
+
+  await t.execution(
+    waitFor(() => calls === 2),
+    'the restored view decided again'
+  )
+  await t.execution(
+    waitFor(() => auto.writers.exemptions.size === 0),
+    'the record settled'
+  )
+
+  t.absent(auto.writers.get(candidate), 'the pre-landing answer did not admit')
+  t.absent(
+    auto.writers.fastForwards.get(b4a.toHex(candidate)),
+    'and no fast-forward candidate was made'
+  )
+})
+
+test('untrusted-writers - an answer during a restore is kept for the restored view', async function (t) {
+  const candidate = crypto.keyPair().publicKey
+  const late = crypto.keyPair().publicKey
+
+  const auto = await create(t, { isTrusted: () => false })
+  await auto.append(encode({ init: true }))
+  await auto.update()
+
+  auto.writers.maxUntrustedWriters = 0
+
+  let calls = 0
+  let release = null
+  let started = null
+  const lookupStarted = new Promise((resolve) => (started = resolve))
+
+  auto.trusted.hooks.isTrusted = (key) => {
+    if (!b4a.equals(key, candidate) && !b4a.equals(key, late)) return false
+
+    calls++
+
+    if (calls === 1) {
+      started()
+      return new Promise((resolve) => (release = resolve))
+    }
+
+    return true
+  }
+
+  const exemptions = trackExemptions(auto.writers)
+
+  auto.writers.wakeup(candidate, 3)
+  await lookupStarted
+
+  auto.trusted.pause()
+  release(true)
+
+  // the paused answer settles without asking anything further
+  await Promise.all(exemptions.get(b4a.toHex(candidate)))
+
+  t.is(calls, 1, 'the paused interval asked nothing')
+  t.is(auto.writers.exemptions.size, 1, 'the hint is kept')
+  t.absent(auto.writers.get(candidate), 'the paused positive did not admit')
+
+  auto.trusted.resume()
+
+  await t.execution(
+    waitFor(() => auto.writers.get(candidate) !== null),
+    'the restored view admitted'
+  )
+
+  t.is(calls, 2, 'the restored view decided again')
+  t.is(auto.writers.get(candidate).announcedLength, 3, 'the kept hint kept its length')
+  t.is(auto.writers.exemptions.size, 0, 'the record settled')
+
+  // a hint that only ever sees the pause is not asked at all, so a resume
+  // before the move cannot mistake the paused denial for a stable one
+  auto.trusted.pause()
+  auto.writers.wakeup(late, 4)
+
+  t.is(calls, 2, 'no lookup started while paused')
+  t.is(auto.writers.exemptions.size, 1, 'the paused hint waits')
+
+  auto.trusted.resume()
+
+  await t.execution(
+    waitFor(() => auto.writers.get(late) !== null),
+    'the move asked the restored view'
+  )
+
+  const settled = auto.writers.get(late)
+  t.is(calls, 3, 'the restored view decided')
+  t.is(settled && settled.announcedLength, 4, 'at its length')
+  t.is(auto.writers.exemptions.size, 0, 'the paused record settled')
+})
+
+test('untrusted-writers - cap-refused exemptions are bounded and coalesced', async function (t) {
+  const keys = randomWriters(3)
+
+  const auto = await create(t, { isTrusted: () => false })
+  await auto.append(encode({ init: true }))
+  await auto.update()
+
+  auto.writers.maxUntrustedWriters = 0
+  auto.writers.maxExemptions = 2
+
+  const calls = []
+  const lookups = new Map()
+  const [first, second, third] = keys.map((key) => b4a.toHex(key))
+  const candidates = new Set([first, second, third])
+
+  auto.trusted.hooks.isTrusted = (key) => {
+    const hex = b4a.toHex(key)
+    // the local writer is looked up by ordinary drains, the hints are not
+    if (!candidates.has(hex)) return false
+    calls.push(hex)
+    return new Promise((resolve, reject) => lookups.set(hex, { resolve, reject }))
+  }
+
+  auto.writers.wakeup(keys[0], 1)
+  auto.writers.wakeup(keys[0], 4)
+  auto.writers.wakeup(keys[1], 1)
+  auto.writers.wakeup(keys[2], 2)
+
+  t.is(calls.length, 2, 'the duplicate and the hint past the budget started no lookup')
+  t.is(auto.writers.exemptions.size, 2, 'the budget bounds the held hints')
+
+  // the stalled hooks are not waited on by a drain
+  await auto.update()
+  t.pass('a stalled exemption does not block the drain')
+
+  // a definite negative frees a slot and is not asked again
+  lookups.get(second).resolve(false)
+  await t.execution(
+    waitFor(() => auto.writers.exemptions.size === 1),
+    'the negative freed a slot'
+  )
+  t.is(calls.length, 2, 'a stable negative was not retried')
+
+  auto.writers.wakeup(keys[2], 2)
+  await t.execution(
+    waitFor(() => calls.length === 3),
+    'the dropped hint was retried'
+  )
+
+  // a throwing hook frees its slot too
+  lookups.get(third).reject(new Error('hook refused'))
+  await t.execution(
+    waitFor(() => auto.writers.exemptions.size === 1),
+    'the throwing hook freed a slot'
+  )
+
+  auto.writers.wakeup(keys[2], 2)
+  await t.execution(
+    waitFor(() => calls.length === 4),
+    'the later announcement asked again'
+  )
+
+  lookups.get(first).resolve(true)
+  lookups.get(third).resolve(true)
+  await t.execution(
+    waitFor(() => auto.writers.exemptions.size === 0),
+    'every record settled'
+  )
+
+  const a = auto.writers.get(keys[0])
+  t.ok(a, 'the trusted hint was admitted')
+  t.is(a.announcedLength, 4, 'the greatest coalesced length was announced')
+
+  const c = auto.writers.get(keys[2])
+  t.ok(c, 'the retried hint was admitted')
+  t.is(c.announcedLength, 2, 'and kept its length')
+})
+
+test('untrusted-writers - a full budget evicts the least recently hinted idle exemption', async function (t) {
+  const [stalled, renewed, idle, fresh] = randomWriters(4)
+  const hex = b4a.toHex
+
+  const auto = await create(t, { isTrusted: () => false })
+  await auto.append(encode({ init: true }))
+  await auto.update()
+
+  auto.writers.maxUntrustedWriters = 0
+  auto.writers.maxExemptions = 3
+
+  let release = null
+  let started = null
+  const lookupStarted = new Promise((resolve) => (started = resolve))
+
+  auto.trusted.hooks.isTrusted = (key) => {
+    if (!b4a.equals(key, stalled)) return false
+    started()
+    return new Promise((resolve) => (release = resolve))
+  }
+
+  // the oldest record is an outstanding lookup, so it is not idle
+  auto.writers.wakeup(stalled, 1)
+  await lookupStarted
+
+  // a paused view leaves its hints idle instead of asking
+  auto.trusted.pause()
+  auto.writers.wakeup(renewed, 5)
+  auto.writers.wakeup(idle, 2)
+
+  t.is(auto.writers.exemptions.size, 3, 'the budget is full')
+
+  // a repeat at a smaller length keeps the record and its greatest length,
+  // but makes it the most recently hinted one
+  auto.writers.wakeup(renewed, 1)
+  auto.writers.wakeup(fresh, 4)
+
+  const exemptions = auto.writers.exemptions
+  const renewedRecord = exemptions.get(hex(renewed))
+  const freshRecord = exemptions.get(hex(fresh))
+
+  t.ok(exemptions.has(hex(stalled)), 'the outstanding lookup kept its slot')
+  t.ok(exemptions.has(hex(renewed)), 'the repeated hint kept its slot')
+  t.absent(exemptions.has(hex(idle)), 'the least recently hinted idle record was evicted')
+  t.ok(exemptions.has(hex(fresh)), 'the new hint took the freed slot')
+  t.is(exemptions.size, 3, 'the budget still bounds the held hints')
+  t.is(renewedRecord && renewedRecord.length, 5, 'the repeated hint kept the greatest length')
+  t.is(freshRecord && freshRecord.length, 4, 'the new hint kept its length')
+
+  // the stalled answer lands on the view its record was asked against before
+  release(false)
+  await t.execution(
+    waitFor(() => exemptions.get(hex(stalled)).inflight === false),
+    'the stalled lookup settled'
+  )
+})
+
+test('untrusted-writers - a pinned hint is not stranded behind stalled exemptions', async function (t) {
+  const [blocked, alsoBlocked, pinned] = randomWriters(3)
+
+  const auto = await create(t, { isTrusted: () => false })
+  await auto.append(encode({ init: true }))
+  await auto.update()
+
+  auto.writers.maxUntrustedWriters = 0
+  auto.writers.maxExemptions = 2
+
+  const waiting = new Set([b4a.toHex(blocked), b4a.toHex(alsoBlocked)])
+  const lookups = new Map()
+  let calls = 0
+
+  auto.trusted.hooks.isTrusted = (key) => {
+    const hex = b4a.toHex(key)
+    if (!waiting.has(hex)) return false
+    calls++
+    return new Promise((resolve) => lookups.set(hex, resolve))
+  }
+
+  // unrelated lookups fill the budget
+  auto.writers.wakeup(blocked, 1)
+  auto.writers.wakeup(alsoBlocked, 1)
+  await t.execution(
+    waitFor(() => lookups.size === 2),
+    'the blocking lookups started'
+  )
+
+  t.is(auto.writers.exemptions.size, 2, 'the budget is full')
+
+  // a new key the host pins needs neither lookup nor slot
+  auto.trusted.pin(pinned)
+  auto.writers.wakeup(pinned, 2)
+
+  t.ok(auto.writers.get(pinned), 'the pinned hint was admitted')
+  t.is(calls, 2, 'and needed no view lookup')
+  t.is(auto.writers.exemptions.size, 2, 'nor an exemption slot')
+
+  // a pin that lands while its own hint waits decides that record too: the slot
+  // goes back now, the call it cannot take back keeps counting until it settles
+  auto.trusted.pin(alsoBlocked)
+  auto.writers.wakeup(alsoBlocked, 3)
+
+  const kept = auto.writers.get(alsoBlocked)
+  t.ok(kept, 'the kept hint was admitted once its author was pinned')
+  t.is(calls, 2, 'still without a further lookup')
+  t.is(auto.writers.exemptions.size, 1, 'the pinned record released its slot')
+  t.is(auto.writers._lookups, 2, 'its outstanding lookup still counts')
+
+  lookups.get(b4a.toHex(alsoBlocked))(false)
+  await t.execution(
+    waitFor(() => auto.writers._lookups === 1),
+    'the settled lookup released its call'
+  )
+
+  t.is(calls, 2, 'and was not asked again')
+  t.is(auto.writers.get(alsoBlocked), kept, 'the admitted writer stays')
+})
+
+async function storedDrain(auto) {
+  const buf = await auto.local.getUserData('autobee/previous-drain')
+  return buf === null ? 0 : encoding.decodePreviousDrain(buf)
+}
+
+test('untrusted-writers - the boot cursor does not pass an unresolved exemption', async function (t) {
+  const key = crypto.keyPair().publicKey
+
+  let resolveLookup = null
+  let lookupStarted = null
+  const started = new Promise((resolve) => (lookupStarted = resolve))
+
+  const auto = await create(t, {
+    isTrusted(k) {
+      if (!b4a.equals(k, key)) return false
+      lookupStarted()
+      return new Promise((resolve) => (resolveLookup = resolve))
+    }
+  })
+
+  await auto.append(encode({ init: true }))
+  await auto.update()
+
+  auto.writers.maxUntrustedWriters = 0
+  auto.writers.maxExemptions = 1
+
+  auto.previousDrain = 1000
+  await auto._storeBoot()
+  t.is(await storedDrain(auto), 1000, 'a settled cursor persists')
+
+  auto.writers.wakeup(key, 3)
+  await started
+
+  auto.previousDrain = 2000
+  await auto._storeBoot()
+  t.is(await storedDrain(auto), 1000, 'an unresolved exemption holds the cursor')
+
+  // capacity frees while the exemption waits: an ordinary hint now tracks the
+  // writer, so its announce cannot be the bump that releases the cursor
+  auto.writers.maxUntrustedWriters = 2
+  auto.writers.wakeup(key, 3)
+  await auto.update()
+
+  t.ok(auto.writers.get(key), 'the ordinary hint tracked the writer')
+
+  resolveLookup(true)
+
+  await t.execution(
+    waitFor(async () => (await storedDrain(auto)) === 2000),
+    'the cursor advanced'
+  )
+  t.pass('the settled exemption lets the cursor advance')
+})
+
+function trackExemptions(writers) {
+  const pending = new Map()
+  const admit = writers._runExemption.bind(writers)
+
+  writers._runExemption = (record) => {
+    const promise = admit(record)
+    const hex = b4a.toHex(record.key)
+    if (!pending.has(hex)) pending.set(hex, [])
+    pending.get(hex).push(promise)
+    return promise
+  }
+
+  return pending
+}
+
 test('untrusted-writers - a landing replaces the view for unresolved answers', async function (t) {
   const admin = await create(t)
   await admin.append(encode({ value: 'landing' }))
@@ -604,6 +1159,7 @@ test('untrusted-writers - a deferred tip decides again after a restore', async f
   const hints = []
   writers.auto = auto
   writers.active = new Map()
+  writers.exemptions = new Map()
   writers.pending = []
   writers.fastForwards = new Map()
   writers.moving = null
@@ -677,7 +1233,7 @@ test('untrusted-writers - a deferred tip decides again after a restore', async f
   trustedHead = headKey
   auto.trusted.resume()
 
-  await writers.moved()
+  writers.onTrustResumed()
 
   await waitFor(() => hints.length === 1)
   await waitFor(() => lookups.length === 3)
@@ -690,16 +1246,16 @@ test('untrusted-writers - a deferred tip decides again after a restore', async f
   t.is(fetches, 2, 'the retry reused both decoded tips, no refetch or append')
   t.is(denied.deferred, false, 'a stable denial is cleared')
 
-  // a moved retry can itself be invalidated by a later restore that finishes
-  // after its move walked the writers: it must decide again from the decoded
+  // a resumed retry can itself be invalidated by a later restore that finishes
+  // after that resume walked the writers: it must decide again from the decoded
   // tip instead of waiting for a tick that may never come
   const late = addWriter(crypto.keyPair().publicKey, lateHead, true)
   blockedHead = lateHead
   late.deferred = true
 
-  await writers.moved()
+  writers.onTrustResumed()
 
-  t.is(lookups.length, 4, 'the marked tip was retried by the move')
+  t.is(lookups.length, 4, 'the marked tip was retried by the resume')
   t.ok(releaseLookup !== null, 'its lookup is in flight')
 
   // the restore completes and its move walks the writers while the retry is out
@@ -707,9 +1263,9 @@ test('untrusted-writers - a deferred tip decides again after a restore', async f
   auto._workingView.view = lateView
   trustedHead = lateHead
   auto.trusted.resume()
-  await writers.moved()
+  writers.onTrustResumed()
 
-  t.is(lookups.length, 4, 'the move has nothing to retry behind the in-flight lookup')
+  t.is(lookups.length, 4, 'the resume has nothing to retry behind the in-flight lookup')
 
   // the stale answer lands after that move: it cannot decide, and retries now
   releaseLookup(true)
@@ -721,8 +1277,8 @@ test('untrusted-writers - a deferred tip decides again after a restore', async f
   t.is(late.fastForward, hints[1], 'from the tip already decoded')
   t.is(fetches, 2, 'no refetch for the late retry')
 
-  // settled results are final: a move has nothing left to retry
-  await writers.moved()
+  // settled results are final: a resume has nothing left to retry
+  writers.onTrustResumed()
 
   t.is(granted.deferred, false, 'a granted tip is settled')
   t.is(denied.deferred, false, 'a stable denial is settled')
