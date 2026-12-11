@@ -238,8 +238,8 @@ module.exports = class Autobee extends ReadyResource {
 
   async holdAcks() {
     this._ackHolds++
-    if (!this._bootGuard.opened) await this._bootGuard.ready()
-    if (this.writers.localWriter.pending !== null) await this.update()
+    // the hold counts before the await, so the drain we wait on cannot ack past it
+    await this.updated()
   }
 
   releaseAcks() {
