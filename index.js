@@ -147,6 +147,9 @@ module.exports = class Autobee extends ReadyResource {
     this._now = handlers.now || Date.now // overridable for clock-drift tests
     this._preapply = handlers.preapply || null
     this._preApplied = false
+    this._onblock = handlers.onblock || null
+    // a denied room stops taking new remote batches until an explicit update()
+    this._deferred = false
     this._remapper = null
     this._remapFailed = false
     this._remapSettle = handlers.remapSettle // override in tests
@@ -418,6 +421,7 @@ module.exports = class Autobee extends ReadyResource {
   async _close() {
     this._interrupting = true
     this._bumpSignal.notify()
+    if (this.writers !== null) this.writers._wakeAdmission()
     if (this._remapper !== null) this._remapper.destroy()
 
     // the local core holds the exclusive lock but the local writer closes it
@@ -669,6 +673,7 @@ module.exports = class Autobee extends ReadyResource {
   }
 
   update() {
+    this._deferred = false
     return this._bump(false)
   }
 
@@ -1116,7 +1121,8 @@ module.exports = class Autobee extends ReadyResource {
     this._updateLocalCore = local
 
     let runs = 0
-    while (!this._interrupting && this.appending && runs++ < 16) await this.update()
+    // an internal wait, not a caller grant: a deferred room stays deferred
+    while (!this._interrupting && this.appending && runs++ < 16) await this._bump(false)
     this.bumpSoon()
   }
 
@@ -1725,6 +1731,7 @@ module.exports = class Autobee extends ReadyResource {
     }
 
     this._moveTo = head
+    if (this.writers !== null) this.writers._wakeAdmission()
     this.bumpSoon()
   }
 

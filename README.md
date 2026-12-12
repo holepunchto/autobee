@@ -83,6 +83,7 @@ Options:
   mostRecentTrusted (target, reference) {}, // the head we vouch for, see Fast-forward
   warmup (view) {},              // prepare a candidate view, see Fast-forward
   ackThreshold: 32,              // flushes we may fall behind before acking, see Acking
+  onblock (roomKey, writerKey, firstSeq, count) {}, // sync or async remote batch admission, see Catch-up throttling
   fastForward: {}                // see Fast-forward
 }
 ```
@@ -138,7 +139,7 @@ other node, and closes the db.
 
 #### `await db.update()`
 
-Trigger a new apply cycle. Useful after replication to process new data.
+Trigger a new apply cycle. Useful after replication to process new data. Also reopens remote admission after `onblock` returned `false` (see Catch-up throttling).
 
 #### `await db.updated()`
 
@@ -241,6 +242,31 @@ Create an anchor node. Returns `{ key, length }`. Anchors are used to create a v
 #### `host.genesis`
 
 `true` if the system has not yet processed any nodes. Use this to bootstrap the first writer.
+
+### Catch-up throttling
+
+An optional `onblock(roomKey, writerKey, firstSeq, count)` decides whether a new remote writer batch is admitted. `roomKey` is `db.key`, `writerKey` is the writer's oplog public key, and the batch covers zero-based sequence numbers `[firstSeq, firstSeq + count)`. Return `true` to admit the whole batch, `false` to defer it, or a promise that resolves to either. One scheduler can serve every room:
+
+```js
+const a = new Autobee(storeA, keyA, { apply, onblock })
+const b = new Autobee(storeB, keyB, { apply, onblock })
+
+function onblock(roomKey, writerKey, firstSeq, count) {
+  // a boolean is used immediately, a promise is awaited by this room's drain
+  return scheduler.admit(roomKey, count)
+}
+
+// when the room is allowed to catch up again
+await a.update()
+```
+
+An async result holds only the returning room's drain. Other rooms keep running. While the decision is outstanding, this room cannot finish local appends, replay or a newly announced writer that needs the drain, so a promise that never settles pins them. A resolved `false` is different: it parks only new remote collection and lets that local work continue as described below. A settled non-boolean value goes through the usual handler error path, as does a rejection while the offer is still being awaited. Do not wait for a same-room drain operation (`db.update()`, `db.updated()` or an append completing) from inside the callback: the drain that called it cannot finish while it waits.
+
+The wait is abandoned only when a fast-forward that needs the drain becomes usable, an explicit `db.moveTo` is queued, or the db closes; an ordinary wakeup does not cancel it. Abandoning the offer does not cancel the caller's promise and does not park the room: the fast-forward lands (or the close proceeds) without that batch, and a late resolution or rejection of the abandoned promise is ignored. While the promise is pending, a newly announced writer whose core the drain still has to open waits with it; heads the room already tracks keep inflating and can still fast-forward.
+
+A deferred batch is not shifted, applied or partially accepted, and the room stops collecting new remote batches. Work admitted earlier can finish, and local appends, replay used to restore ordering, and legacy migration continue: they are not charged to the hook. Replay is only discovered from the room's own saved writes: a range one of them linked, and what those batches linked in turn, is restored without asking when a landing on another branch left it out, while a batch past it still needs a grant. Applying a remote range earlier does not by itself make it replayable — a range only a peer links still goes through the hook. The proof must reach a batch boundary on a writer core that has not reorged; an anchor naming a single node inside a multi-block append, or history from a reorged core, cannot restore a whole batch by itself and stays with the hook. A batch is admitted or deferred whole, so a batch larger than the usual burst must be handled by the caller's policy, for example admit one and carry the debt.
+
+Admission reopens only through `db.update()`: `db.updated()` is a wait, not a grant, and automatic wakes do not retry. Fast-forward discovery and landing keep working while deferred, so a permanently denying hook leaves the room catching up only by fast-forward; with no eligible trusted head it stays behind, which is expected. A settled non-boolean result goes through the usual handler error path instead of being treated as a grant.
 
 ### Fast-forward
 
