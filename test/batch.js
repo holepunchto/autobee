@@ -454,6 +454,119 @@ test('batch - onblock defers a remote three-node batch until an explicit update'
   t.is(offers.length, 2, 'the explicit retry offered the batch again')
 })
 
+test('batch - an async onblock grant admits the pending batch once', async function (t) {
+  const auto1 = await create(t)
+
+  const offers = []
+  let armed = false
+  let grant = null
+
+  const auto2 = await create(t, auto1.key, {
+    fastForward: false,
+    onblock(roomKey, writerKey, firstSeq, count) {
+      offers.push({ roomKey, writerKey, firstSeq, count })
+      if (!armed) return true
+      return new Promise((resolve) => {
+        grant = resolve
+      })
+    }
+  })
+
+  await auto1.append(encode({ addWriter: auto2.local.id }))
+  await replicateAndSync(auto1, auto2)
+  t.ok(auto2.writable, 'auto2 is a writer')
+
+  offers.length = 0
+  const before = await dump(auto2)
+  armed = true
+
+  const done = replicate(auto1, auto2)
+  t.teardown(done)
+
+  await auto1.append([
+    encode({ msg: 'async-1' }),
+    encode({ msg: 'async-2' }),
+    encode({ msg: 'async-3' })
+  ])
+
+  await waitFor(() => offers.length > 0)
+  t.absent(auto2.getLastError(), 'the promise result was awaited, not treated as an error')
+  t.is(await dump(auto2), before, 'the held grant did not admit the batch')
+  t.ok(grant !== null, 'the hook returned a promise')
+  if (grant === null) return
+
+  grant(true)
+
+  await waitFor(async () => {
+    const entry = await auto2.view.get(b4a.from('latest'))
+    return entry !== null && decode(entry.value).msg === 'async-3'
+  })
+  t.is(offers.length, 1, 'the granted batch was offered once')
+})
+
+test('batch - an async onblock denial waits for an explicit update', async function (t) {
+  const auto1 = await create(t)
+
+  const offers = []
+  let armed = false
+  let deny = null
+
+  const auto2 = await create(t, auto1.key, {
+    fastForward: false,
+    onblock(roomKey, writerKey, firstSeq, count) {
+      offers.push({ roomKey, writerKey, firstSeq, count })
+      if (!armed) return true
+      if (deny === null) {
+        return new Promise((resolve) => {
+          deny = resolve
+        })
+      }
+      return true
+    }
+  })
+
+  await auto1.append(encode({ addWriter: auto2.local.id }))
+  await replicateAndSync(auto1, auto2)
+
+  offers.length = 0
+  const before = await dump(auto2)
+  armed = true
+
+  const done = replicate(auto1, auto2)
+  t.teardown(done)
+
+  await auto1.append([
+    encode({ msg: 'async-1' }),
+    encode({ msg: 'async-2' }),
+    encode({ msg: 'async-3' })
+  ])
+
+  await waitFor(() => deny !== null)
+  t.absent(auto2.getLastError(), 'the promise result was awaited, not treated as an error')
+  t.is(await dump(auto2), before, 'the held denial did not admit the batch')
+  t.is(auto2._deferred, false, 'a held offer is not a denial')
+
+  deny(false)
+  await auto2.updated()
+
+  t.is(await dump(auto2), before, 'the denied batch stayed out of the view')
+  t.is(auto2._deferred, true, 'the denied room is parked')
+  t.is(offers.length, 1, 'the batch was offered once')
+
+  await auto2.wakeup({ key: auto1.local.key, length: auto1.local.length })
+  await auto2.updated()
+  t.is(offers.length, 1, 'a background bump did not offer the batch again')
+
+  await auto2.update()
+
+  await waitFor(async () => {
+    const entry = await auto2.view.get(b4a.from('latest'))
+    return entry !== null && decode(entry.value).msg === 'async-3'
+  })
+  t.is(auto2._deferred, false, 'the explicit update reopened admission')
+  t.is(offers.length, 2, 'the explicit retry offered the batch again')
+})
+
 test('batch - a deferred room still applies local writes and closes cleanly', async function (t) {
   const auto1 = await create(t)
 
@@ -490,6 +603,44 @@ test('batch - a deferred room still applies local writes and closes cleanly', as
 
   await auto2.close()
   t.pass('closed cleanly while a remote batch stays deferred')
+})
+
+test('batch - a pending async onblock result does not pin close', async function (t) {
+  const auto1 = await create(t)
+
+  let armed = false
+  let release = null
+
+  const auto2 = await create(t, auto1.key, {
+    fastForward: false,
+    onblock() {
+      if (!armed) return true
+      return new Promise((resolve) => {
+        release = resolve
+      })
+    }
+  })
+
+  await auto1.append(encode({ addWriter: auto2.local.id }))
+  await replicateAndSync(auto1, auto2)
+
+  const done = replicate(auto1, auto2)
+  t.teardown(done)
+
+  armed = true
+  await auto1.append([encode({ msg: 'pending-1' }), encode({ msg: 'pending-2' })])
+
+  await waitFor(() => release !== null)
+  t.absent(auto2.getLastError(), 'the pending result was not treated as an error')
+  t.ok(auto2.busy, 'the room is waiting for the hook result')
+
+  const settle = release
+  await auto2.close()
+  t.pass('closed while the hook result was pending')
+
+  settle(true)
+  await Promise.resolve()
+  t.pass('a late grant after close was ignored')
 })
 
 test('batch - one scheduler can park a room and keep another running', async function (t) {
@@ -554,7 +705,7 @@ test('batch - one scheduler can park a room and keep another running', async fun
 })
 
 for (const [kind, result] of [
-  ['a promise', () => Promise.resolve(true)],
+  ['a promise of a non-boolean', () => Promise.resolve('yes')],
   ['no return value', () => undefined]
 ]) {
   test(`batch - an invalid onblock result (${kind}) is an error, not a grant`, async function (t) {
@@ -645,7 +796,7 @@ test('batch - a rejected async onblock result takes the error path, not the proc
   await new Promise((resolve) => setTimeout(resolve, 200))
 
   t.ok(error, 'the rejected result surfaced through the error path')
-  t.ok(error && /boolean/.test(error.message), 'the error names the boolean contract')
+  t.ok(error && /scheduler refused/.test(error.message), 'the original rejection surfaced')
   t.is(auto2.getLastError(), error, 'the error went through the usual handler path')
   t.is(applied.length, 0, 'nothing was admitted')
   t.is(escapes.length, 0, 'the scheduler rejection did not escape as an unhandled rejection')

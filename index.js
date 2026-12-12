@@ -403,6 +403,7 @@ module.exports = class Autobee extends ReadyResource {
   async _close() {
     this._interrupting = true
     this._bumpSignal.notify()
+    if (this.writers !== null) this.writers._wakeAdmission()
     if (this._remapper !== null) this._remapper.destroy()
 
     // the local core holds the exclusive lock but the local writer closes it
@@ -1679,6 +1680,7 @@ module.exports = class Autobee extends ReadyResource {
     }
 
     this._moveTo = head
+    if (this.writers !== null) this.writers._wakeAdmission()
     this.bumpSoon()
   }
 

@@ -1,6 +1,7 @@
 const test = require('brittle')
 const b4a = require('b4a')
 const Corestore = require('corestore')
+const uncaughts = require('uncaughts')
 
 const encoding = require('../lib/encoding.js')
 
@@ -1264,6 +1265,179 @@ test('a deferred batch is covered by a fast-forward and never applied', async fu
   t.teardown(connected)
   await sync(auto1, auto2, auto3)
   t.ok(await same(auto1, auto2, auto3), 'all peers converge')
+})
+
+for (const late of ['resolve', 'reject']) {
+  test(`fast-forward - a held async onblock yields to a landing (${late})`, async function (t) {
+    t.timeout(60000)
+
+    const applied = []
+    const offers = []
+    let armed = false
+    let release = null
+
+    const auto1 = await create(t)
+    const auto2 = await create(t, auto1.key, {
+      onblock(roomKey, writerKey, firstSeq, count) {
+        offers.push({ roomKey, writerKey, firstSeq, count })
+        if (!armed || release !== null) return true
+        return new Promise((resolve, reject) => {
+          release = late === 'reject' ? () => reject(new Error('late rejection')) : resolve
+        })
+      },
+      apply(nodes, view, host) {
+        for (const node of nodes) applied.push(b4a.toString(node.key, 'hex') + '.' + node.length)
+        return apply(nodes, view, host)
+      }
+    })
+
+    await auto1.append(encode({ addWriter: auto2.local.id }))
+    await replicateAndSync(auto1, auto2)
+    t.ok(auto2.writable, 'auto2 is a writer')
+
+    offers.length = 0
+    const before = await dump(auto2)
+    const firstSeq = auto1.local.length
+    const covered = new Set(
+      [1, 2, 3].map((i) => b4a.toString(auto1.local.key, 'hex') + '.' + (firstSeq + i))
+    )
+
+    const done12 = replicate(auto1, auto2)
+    t.teardown(done12)
+
+    const landed = new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(null), 10_000)
+      auto2.once('move-to', (to) => {
+        clearTimeout(timer)
+        resolve(to)
+      })
+    })
+
+    armed = true
+    await auto1.append([
+      encode({ msg: 'held-1' }),
+      encode({ msg: 'held-2' }),
+      encode({ msg: 'held-3' })
+    ])
+
+    await waitFor(() => release !== null)
+    const settle = release
+
+    t.absent(auto2.getLastError(), 'the pending result was awaited, not treated as an error')
+    t.is(await dump(auto2), before, 'the held batch was not applied')
+    t.is(auto2._deferred, false, 'a held offer is not a denial')
+
+    // auto1 is already tracked: its newer head can inflate while the offer waits
+    for (let i = 0; i < 20; i++) await auto1.append(encode({ msg: 'ahead-' + i }))
+
+    const waking = auto2.wakeup({ key: auto1.local.key, length: auto1.local.length })
+
+    const to = await landed
+    t.ok(to, 'the fast-forward landed while the hook result was held')
+    t.is(
+      offers.filter((o) => o.firstSeq === firstSeq && o.count === 3).length,
+      1,
+      'the held batch was not offered again before the landing'
+    )
+    t.is(auto2._deferred, false, 'abandoning the offer did not park the room')
+    t.absent(
+      applied.find((ref) => covered.has(ref)),
+      'apply never saw the covered batch'
+    )
+
+    const escapes = []
+    const onEscape = (err) => escapes.push(err)
+    uncaughts.on(onEscape)
+    t.teardown(() => uncaughts.off(onEscape))
+
+    settle(true)
+    await waking
+    await auto2.updated()
+    await new Promise((resolve) => setTimeout(resolve, 200))
+
+    t.is(escapes.length, 0, 'a late settlement did not escape as an unhandled rejection')
+    t.absent(auto2.getLastError(), 'a late settlement did not take the error path')
+  })
+}
+
+test('fast-forward - a move queued inside onblock abandons that offer', async function (t) {
+  t.timeout(60000)
+
+  const applied = []
+  const offers = []
+  let armed = false
+  let release = null
+  let auto2 = null
+
+  const auto1 = await create(t)
+  auto2 = await create(t, auto1.key, {
+    onblock(roomKey, writerKey, firstSeq, count) {
+      offers.push({ roomKey, writerKey, firstSeq, count })
+      if (!armed || release !== null) return true
+
+      auto2.moveTo({ key: auto1.local.key, length: auto1.local.length })
+
+      return new Promise((resolve) => {
+        release = resolve
+      })
+    },
+    apply(nodes, view, host) {
+      for (const node of nodes) applied.push(b4a.toString(node.key, 'hex') + '.' + node.length)
+      return apply(nodes, view, host)
+    }
+  })
+
+  await auto1.append(encode({ addWriter: auto2.local.id }))
+  await replicateAndSync(auto1, auto2)
+  t.ok(auto2.writable, 'auto2 is a writer')
+
+  offers.length = 0
+  const firstSeq = auto1.local.length
+  const covered = new Set(
+    [1, 2, 3].map((i) => b4a.toString(auto1.local.key, 'hex') + '.' + (firstSeq + i))
+  )
+
+  const done12 = replicate(auto1, auto2)
+  t.teardown(done12)
+
+  const landed = new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), 10_000)
+    auto2.once('move-to', (to) => {
+      clearTimeout(timer)
+      resolve(to)
+    })
+  })
+
+  armed = true
+  await auto1.append([
+    encode({ msg: 'held-1' }),
+    encode({ msg: 'held-2' }),
+    encode({ msg: 'held-3' })
+  ])
+
+  await waitFor(() => release !== null)
+  const settle = release
+
+  t.absent(auto2.getLastError(), 'the pending result was not treated as an error')
+  t.is(auto2._deferred, false, 'a held offer is not a denial')
+
+  const to = await landed
+  t.ok(to, 'the queued move landed while the hook result was held')
+  t.is(
+    offers.filter((o) => o.firstSeq === firstSeq && o.count === 3).length,
+    1,
+    'the held batch was not offered again'
+  )
+  t.is(auto2._deferred, false, 'abandoning the offer did not park the room')
+  t.absent(
+    applied.find((ref) => covered.has(ref)),
+    'apply never saw the moved-over batch'
+  )
+
+  settle(true)
+  await auto2.updated()
+
+  t.absent(auto2.getLastError(), 'the late grant did not take the error path')
 })
 
 test('a saved local write replays its dependency chain after a landing while parked', async function (t) {
