@@ -1510,6 +1510,15 @@ module.exports = class Autobee extends ReadyResource {
     }
 
     for (const { key } of changed) this.writers.changed(key)
+
+    // only an ordinary applied batch of the current local writer counts as
+    // history this room applied: a checkpoint or an adopted core does not
+    if (local && this._onblock !== null) {
+      const w = this.writers.localWriter
+      if (w !== null && b4a.equals(w.key, batch[0].key)) {
+        w._recordApplied(batch[0].length - 1, batch[batch.length - 1].length)
+      }
+    }
   }
 
   _hasUnappliedWriters() {

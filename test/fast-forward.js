@@ -1440,7 +1440,131 @@ test('fast-forward - a move queued inside onblock abandons that offer', async fu
   t.absent(auto2.getLastError(), 'the late grant did not take the error path')
 })
 
-test('a saved local write replays its dependency chain after a landing while parked', async function (t) {
+test('fast-forward - an offer preempted by a move that closes for good is offered again', async function (t) {
+  t.timeout(60000)
+
+  const applied = []
+  const offers = []
+  const decisions = []
+  let armed = false
+  let moving = false
+
+  // a head nobody serves: the move onto it stays live and never lands
+  const store = new Corestore(await t.tmp(), { manifestVersion: 2 })
+  t.teardown(() => store.close())
+
+  const unserved = store.get({ name: 'unserved' })
+  await unserved.ready()
+
+  const auto1 = await create(t)
+  const auto2 = await create(t, auto1.key, {
+    onblock(roomKey, writerKey, firstSeq, count) {
+      offers.push({ roomKey, writerKey, firstSeq, count })
+      if (!armed) return true
+
+      // the move that takes the first offer over is queued from the hook
+      if (!moving) {
+        moving = true
+        auto2.moveTo({ key: unserved.key, length: 1 })
+      }
+
+      return new Promise((resolve, reject) => decisions.push({ resolve, reject }))
+    },
+    apply(nodes, view, host) {
+      for (const node of nodes) applied.push(b4a.toString(node.key, 'hex') + '.' + node.length)
+      return apply(nodes, view, host)
+    }
+  })
+
+  await auto1.append(encode({ addWriter: auto2.local.id }))
+  await replicateAndSync(auto1, auto2)
+  t.ok(auto2.writable, 'auto2 is a writer')
+
+  const done12 = replicate(auto1, auto2)
+  t.teardown(done12)
+
+  offers.length = 0
+  const firstSeq = auto1.local.length
+  const hexRoot = b4a.toString(auto1.local.key, 'hex')
+  const covered = [1, 2, 3].map((i) => hexRoot + '.' + (firstSeq + i))
+  const offered = () => offers.filter((o) => o.firstSeq === firstSeq).length
+  const appliedLength = async () => {
+    const info = await auto2.system.get(auto1.local.key)
+    return info === null ? 0 : info.length
+  }
+
+  armed = true
+  await auto1.append([
+    encode({ msg: 'offered-1' }),
+    encode({ msg: 'offered-2' }),
+    encode({ msg: 'offered-3' })
+  ])
+
+  await waitFor(() => auto2.writers._admissionHeld !== null)
+  t.ok(
+    b4a.equals(auto2.writers._admissionHeld.key, auto1.local.key),
+    'the move holds the offer it preempted'
+  )
+
+  await auto2.updated()
+  t.ok(auto2.writers.moving !== null, 'the move is the active candidate')
+
+  // a replacement is queued, and the active move closes for good before the
+  // drain installs it: the hold now belongs to the replacement
+  const current = auto2.writers.moving
+  auto2.moveTo({ key: unserved.key, length: 1 })
+  await current.close()
+  t.ok(current.isClosed && current.head === null, 'the active move closed for good')
+
+  await eventually(() => auto2.writers.moving !== null && auto2.writers.moving !== current)
+  t.ok(auto2.writers.moving !== current, 'the replacement move is installed')
+  t.ok(
+    auto2.writers._admissionHeld !== null &&
+      b4a.equals(auto2.writers._admissionHeld.key, auto1.local.key),
+    'the replacement kept the hold'
+  )
+  // the drain settles: with the hold kept it skips the offer and finishes
+  await eventually(() => auto2._draining === null || decisions.length > 1)
+  t.is(decisions.length, 1, 'nothing was offered again while the replacement lives')
+
+  // the replacement closes for good too: the preempted offer is offered again
+  await auto2.writers.moving.close()
+  await waitFor(() => decisions.length === 2)
+  t.is(offered(), 2, 'the preempted offer was made again')
+
+  // a late rejection of the abandoned offer decides nothing
+  const escapes = []
+  const onEscape = (err) => escapes.push(err)
+  uncaughts.on(onEscape)
+  t.teardown(() => uncaughts.off(onEscape))
+
+  decisions[0].reject(new Error('late rejection'))
+  // one turn of the loop for the runtime to report an unhandled rejection
+  await new Promise((resolve) => setTimeout(resolve, 0))
+
+  t.is(decisions.length, 2, 'the retry is the only decision pending')
+  t.is(offered(), 2, 'the late rejection did not ask again')
+  t.is(escapes.length, 0, 'the late rejection did not escape as an unhandled rejection')
+  t.absent(auto2.getLastError(), 'the late rejection did not take the error path')
+  t.is(auto2._deferred, false, 'the late rejection did not park the room')
+  t.is(await appliedLength(), firstSeq, 'nothing applied on the old offer')
+
+  decisions[1].resolve(true)
+  await waitFor(async () => (await appliedLength()) === firstSeq + 3)
+
+  t.alike(
+    [...new Set(applied)].filter((ref) => covered.includes(ref)),
+    covered,
+    'the reoffered batch applied'
+  )
+  t.is(await appliedLength(), firstSeq + 3, 'the new decision stands')
+  t.is(offered(), 2, 'and was not offered again')
+  t.is(auto2.writers._admissionHeld, null, 'nothing is held once the replacement ended')
+  t.absent(auto2.getLastError(), 'the room is healthy')
+  t.absent(auto2.closing, 'and stays open')
+})
+
+test('a saved local write replays its chain and membership after a landing while parked', async function (t) {
   t.timeout(60000)
 
   const offers = []
@@ -1449,6 +1573,8 @@ test('a saved local write replays its dependency chain after a landing while par
 
   const auto1 = await create(t)
   const auto2 = await create(t, auto1.key, {
+    // the recovery below is ours to reach, never an automatic landing
+    fastForward: false,
     onblock(roomKey, writerKey, firstSeq, count) {
       offers.push({ roomKey, writerKey, firstSeq, count })
       return allow
@@ -1462,14 +1588,17 @@ test('a saved local write replays its dependency chain after a landing while par
   const auto4 = await create(t, auto1.key)
   const auto5 = await create(t, auto1.key)
 
-  await auto1.append(encode({ addWriter: auto2.local.id }))
+  // the fork writer never sees the parked writer admitted
   await auto1.append(encode({ addWriter: auto5.local.id }))
-  await replicateAndSync(auto1, auto2, auto3, auto4, auto5)
-  t.ok(auto2.writable && auto5.writable, 'the joiners are writers')
-  t.absent(auto3.writable || auto4.writable, 'neither middle writer is admitted yet')
+  await replicateAndSync(auto1, auto3, auto4, auto5)
+  t.ok(auto5.writable, 'the fork writer is a writer')
+  t.absent(
+    auto2.writable || auto3.writable || auto4.writable,
+    'the parked writer and neither middle writer is admitted'
+  )
 
   // the chain: auto1's three-block range admits auto3, auto3's batch admits
-  // auto4, and auto4's batch is what the saved local write below links
+  // auto4, and auto1's grant of the parked writer below links both
   const linkedFrom = auto1.local.length
   await auto1.append([
     encode({ msg: 'linked-1' }),
@@ -1505,12 +1634,18 @@ test('a saved local write replays its dependency chain after a landing while par
     'the second middle batch links the first'
   )
 
+  // its grant closes the chain the saved write below links
+  await auto1.append(encode({ addWriter: auto2.local.id }))
+  const grantedTo = auto1.local.length
+  t.is(grantedTo, linkedTo + 1, 'the grant is the next node of the chain writer')
+
   await replicateAndSync(auto1, auto2, auto3, auto4)
+  t.ok(auto2.writable, 'the chain admitted the parked writer')
 
   const appliedRemote = await auto2.system.get(auto1.local.key)
   const appliedMiddle = await auto2.system.get(auto3.local.key)
   const appliedLast = await auto2.system.get(auto4.local.key)
-  t.is(appliedRemote.length, linkedTo, 'the room applied the multi-block range')
+  t.is(appliedRemote.length, grantedTo, 'the room applied the multi-block range and the grant')
   t.is(appliedMiddle.length, middleTo, 'and the batch that admits the first middle writer')
   t.is(appliedLast.length, lastTo, 'and the one that admits the second')
 
@@ -1528,10 +1663,17 @@ test('a saved local write replays its dependency chain after a landing while par
   await auto2.updated()
   t.is(auto2._deferred, true, 'the denial parked the room')
 
-  // saved while parked: it links auto4's batch, two grants past auto1's range
+  // saved while parked: it links auto4's batch and the grant of itself
   await auto2.append(encode({ msg: 'saved' }))
   await waitFor(() => auto2.local.length === 1).catch(() => {})
   t.is(auto2.local.length, 1, 'the saved write is in the local core')
+  t.is(auto2.writers.localWriter.appliedLength, 1, 'the saved write is history this room applied')
+
+  const savedLinks = encoding.decodeOplog(await auto2.local.get(0)).links
+  t.ok(
+    savedLinks.some((link) => b4a.equals(link.key, auto1.local.key) && link.length === grantedTo),
+    'the saved write links the batch that grants it'
+  )
 
   // auto5 never saw the chain
   for (let i = 0; i < 6; i++) await auto5.append(encode({ msg: 'ahead-' + i }))
@@ -1544,7 +1686,7 @@ test('a saved local write replays its dependency chain after a landing while par
   t.is(branchRemote.length, linkedFrom, 'the other branch never applied the linked range')
   t.absent(branchMiddle, 'nor admitted the first middle writer')
   t.absent(branchLast, 'nor the second')
-  t.is(branchLocal.length, 0, 'nor applied the saved write built on them')
+  t.absent(branchLocal, 'nor admitted the parked writer whose write is built on them')
 
   const done25 = replicate(auto2, auto5)
   t.teardown(done25)
@@ -1567,6 +1709,10 @@ test('a saved local write replays its dependency chain after a landing while par
     'the landed state has no head of the dependency chain or the saved write'
   )
   t.is(auto2._deferred, true, 'the room is still parked')
+  t.ok(
+    await auto2.writers.localWriter._isAppliedLocally(0, 1),
+    'the landing left the saved write as proof it applied and still holds'
+  )
 
   const permits = offers.length
   await auto2.append(encode({ msg: 'fresh' }))
@@ -1578,12 +1724,17 @@ test('a saved local write replays its dependency chain after a landing while par
 
   t.alike([...(await appliedFrom(auto2, auto2))].sort(), [1, 2], 'both local writes applied')
   t.is(auto2.local.length, 2, 'both are durably in the local core')
+  t.ok(auto2.writable, 'the replayed grant made the parked writer a member again')
+  t.ok(
+    await auto2.writers.localWriter._isAppliedLocally(0, 2),
+    'replaying did not outgrow what this room applied and persisted'
+  )
   t.is(auto2._deferred, true, 'the public append did not reopen admission')
   t.is(offers.length, permits, 'recovery asked the scheduler for nothing')
   t.absent(
     offers.find(
       (o) =>
-        (b4a.equals(o.writerKey, auto1.local.key) && o.firstSeq < linkedTo) ||
+        (b4a.equals(o.writerKey, auto1.local.key) && o.firstSeq < grantedTo) ||
         (b4a.equals(o.writerKey, auto3.local.key) && o.firstSeq < middleTo) ||
         (b4a.equals(o.writerKey, auto4.local.key) && o.firstSeq < lastTo)
     ),
@@ -1593,7 +1744,7 @@ test('a saved local write replays its dependency chain after a landing while par
   const deferred = await auto2.system.get(auto1.local.key)
   const restoredMiddle = await auto2.system.get(auto3.local.key)
   const restoredLast = await auto2.system.get(auto4.local.key)
-  t.is(deferred.length, linkedTo, 'the deferred suffix stayed deferred while the chain replayed')
+  t.is(deferred.length, grantedTo, 'the deferred suffix stayed deferred while the chain replayed')
   t.is(
     restoredMiddle && restoredMiddle.length,
     middleTo,
@@ -1633,8 +1784,85 @@ test('a saved local write replays its dependency chain after a landing while par
     'the granted suffix applied'
   )
   t.ok(
-    offers.some((o) => b4a.equals(o.writerKey, auto1.local.key) && o.firstSeq >= linkedTo),
+    offers.some((o) => b4a.equals(o.writerKey, auto1.local.key) && o.firstSeq >= grantedTo),
     'the new suffix was offered'
+  )
+})
+
+test('fast-forward - a local core adopted with history is not replay proof', async function (t) {
+  // a room whose writer links its history to another writer's batch
+  const auto1 = await create(t)
+  const author = await create(t, auto1.key)
+
+  await auto1.append(encode({ addWriter: author.local.id }))
+  await replicateAndSync(auto1, author)
+  t.ok(author.writable, 'the other room admitted its writer')
+
+  await auto1.append(encode({ msg: 'linked' }))
+  await replicateAndSync(auto1, author)
+
+  await author.append(encode({ msg: 'adopted' }))
+  const links = encoding.decodeOplog(await author.local.get(0)).links
+  t.ok(
+    links.some((link) => b4a.equals(link.key, auto1.local.key)),
+    'the adopted core links another writer'
+  )
+
+  // a room that never applied any of it adopts that core as its local writer
+  const auto2 = await create(t, { fastForward: false, onblock: () => false })
+  t.teardown(replicate(auto2, author))
+
+  // the history is on this store before it is adopted, as an existing core would be
+  const fetched = auto2.store.get({ key: author.local.key, active: true })
+  await fetched.ready()
+  t.ok(await fetched.get(0, { timeout: 5000 }), 'the adopted history is on disk')
+  await fetched.close()
+
+  await auto2.setLocal(author.local.key)
+  await eventually(() => b4a.equals(auto2.writers.localWriter.key, author.local.key))
+  await auto2.updated()
+
+  t.is(auto2.writers.localWriter.core.length, 1, 'the adopted core has history on disk')
+  t.is(auto2.writers.localWriter.replayBound, 0, 'but persisted blocks are not proof by themselves')
+
+  const linked = auto2.writers.get(auto1.local.key)
+  t.is(linked === null ? 0 : linked.replayLength, 0, 'and prove nothing of the writer they link')
+  t.absent(await auto2.system.get(auto1.local.key), 'the batch it links was not replayed')
+
+  // a checkpoint install records a length for this writer without a batch this
+  // room applied. the blocks are on disk and linked, the retreat is not proof
+  const w = auto2.writers.localWriter
+  w.length = 1
+  w.systemHead = null
+  await w._updateSystem()
+
+  t.is(w.length, 0, 'the retreat dropped the imported length')
+  t.is(w.replayBound, 0, 'and a checkpoint-only interval is not local proof')
+  t.is(w.appliedLength, 0, 'the checkpoint added no applied history')
+  t.absent(await w._isAppliedLocally(0, 1), 'no batch this room applied backs it')
+})
+
+test('fast-forward - local replay proof needs the whole batch on disk', async function (t) {
+  const auto = await create(t, { fastForward: false, onblock: () => false })
+  const w = auto.writers.localWriter
+
+  await auto.append(encode({ msg: 'saved' }))
+
+  // a second batch was applied while queued: its block is not in the core yet
+  w._recordApplied(0, 2)
+
+  t.is(w.appliedLength, 2, 'the applied batch is recorded')
+  t.ok(await w._isAppliedLocally(0, 1), 'a batch wholly on disk proves')
+  t.absent(await w._isAppliedLocally(0, 2), 'a missing block is not proof')
+
+  // an endpoint after a gap this room did not apply certifies nothing
+  const gapped = await create(t, { fastForward: false, onblock: () => false })
+  gapped.writers.localWriter._recordApplied(1, 2)
+
+  t.is(gapped.writers.localWriter.appliedLength, 0, 'the gap did not advance the prefix')
+  t.absent(
+    await gapped.writers.localWriter._isAppliedLocally(1, 2),
+    'and the later batch is not proof'
   )
 })
 
