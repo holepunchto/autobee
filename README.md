@@ -256,6 +256,10 @@ Return whether `key` is a writer you trust, judged against the `reference` view.
 
 Positive answers are cached until an undo rewinds the view, and the default is `true` unless you supply `mostRecentTrusted`, in which case it is `false`.
 
+Revoking a trusted writer is best effort. A view that was trusted once may already have been seen, and fast-forwarded onto, by other peers, so a revoke cannot take it back.
+
+If you need to revoke a writer, rotate it instead, and keep in mind that any revoke ultimately depends on the cooperation of the writer being revoked. The effort is better spent up front: only promote writers you can truly trust.
+
 A key you hand in yourself, through `fastForward.boot` or `moveTo`, is trusted from then on without asking the hook.
 
 #### `mostRecentTrusted(target, reference)`
