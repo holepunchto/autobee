@@ -500,12 +500,6 @@ module.exports = class Autobee extends ReadyResource {
     return new ApplyView(bee, this)
   }
 
-  // a stable read of the working view: the live one is moved in place under a
-  // caller that holds it, and closing this one tears down the reads it started
-  openWorkingView({ timeout } = {}) {
-    return new ApplyView(this._workingBee.snapshot({ timeout }), this)
-  }
-
   openCore(key) {
     const encryption = this.encryptionKey ? new WriterEncryption(this) : null
     const group = this.wakeupCapability ? this.wakeupCapability.discoveryKey : null
@@ -1557,8 +1551,7 @@ module.exports = class Autobee extends ReadyResource {
   async _storeBoot() {
     const proms = []
 
-    // a hint still waiting on its exemption would be lost by a restart
-    if (!this._hasUnappliedWriters() && !this.writers.hasPendingExemptions()) {
+    if (!this._hasUnappliedWriters()) {
       this._storedPreviousDrain = this.previousDrain
     }
 
