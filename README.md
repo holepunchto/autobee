@@ -254,7 +254,7 @@ A stamped head is followed when the key it names is trusted, or the writer that 
 
 Return whether `key` is a writer you trust, judged against the `reference` view.
 
-Positive answers are cached until an undo rewinds the view, and the default is `true` unless you supply `mostRecentTrusted`, in which case it is `false`.
+Positive answers are cached, and the default is `true` unless you supply `mostRecentTrusted`, in which case it is `false`.
 
 Revoking a trusted writer is best effort. A view that was trusted once may already have been seen, and fast-forwarded onto, by other peers, so a revoke cannot take it back.
 

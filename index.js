@@ -1445,9 +1445,6 @@ module.exports = class Autobee extends ReadyResource {
     if (t.undo) {
       this.stats.undos++
       t.view = await this.system.undo(t.undo)
-
-      // after the undo, so an answer asked while it ran is not cached either
-      this.trusted.clear()
       await this.writers.moved()
     }
 

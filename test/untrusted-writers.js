@@ -357,7 +357,7 @@ test('untrusted-writers - a refused wakeup during a local handoff keeps the inco
   t.is(auto.writers.active.get(b4a.toHex(core.key)), local, 'exactly one writer tracks it')
 })
 
-test('untrusted-writers - a denial from an undone view is asked again', async function (t) {
+test('untrusted-writers - a denial from before a clear is asked again', async function (t) {
   const candidate = crypto.keyPair().publicKey
 
   const auto = await create(t, { isTrusted: () => false })
@@ -381,29 +381,27 @@ test('untrusted-writers - a denial from an undone view is asked again', async fu
       return new Promise((resolve) => (resolveCandidate = resolve))
     }
 
-    // the view the undo restored trusts it
     return true
   }
 
   auto.writers.wakeup(candidate, 3)
   await candidateCheck
 
-  // what an undo does: the cache is dropped before the answer lands
   auto.trusted.clear()
 
   resolveCandidate(false)
 
   await t.execution(
     waitFor(() => auto.writers.get(candidate) !== null),
-    'the restored view admitted'
+    'the second answer admitted'
   )
 
-  t.is(calls, 2, 'the restored view decided again')
+  t.is(calls, 2, 'it was asked again')
   t.is(auto.writers.get(candidate).announcedLength, 3, 'the hint kept its length')
   t.is(auto.writers.exemptions.size, 0, 'the record settled')
 })
 
-test('untrusted-writers - an admission in flight over an undo still admits', async function (t) {
+test('untrusted-writers - an admission in flight over a clear still admits', async function (t) {
   const candidate = crypto.keyPair().publicKey
 
   const auto = await create(t, { isTrusted: () => false })
@@ -436,9 +434,8 @@ test('untrusted-writers - an admission in flight over an undo still admits', asy
     'the answer in flight admitted'
   )
 
-  // revoking is best effort, but the undo still gets to drop the answer
   t.is(calls, 1, 'nothing was asked again')
-  t.absent(auto.trusted.trusted.get(b4a.toHex(candidate)), 'it is not cached past the undo')
+  t.absent(auto.trusted.trusted.get(b4a.toHex(candidate)), 'it is not cached past the clear')
   t.is(auto.writers.exemptions.size, 0, 'the record settled')
 })
 
