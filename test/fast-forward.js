@@ -1327,8 +1327,10 @@ async function appliedFrom(auto, writer) {
 
 test('a ready fast-forward retires a stalled apply', (t) => stalledApply(t, false))
 test('a stalled apply recovers after a superseding move', (t) => stalledApply(t, true))
+test('a read stream destroyed by a retiring apply does not close the db', (t) =>
+  stalledApply(t, false, true))
 
-async function stalledApply(t, superseded) {
+async function stalledApply(t, superseded, stream = false) {
   const applyNodes = async (nodes, view, host) => {
     if (!nodes.some((n) => decode(n.value).stale)) await apply(nodes, view, host)
   }
@@ -1346,6 +1348,9 @@ async function stalledApply(t, superseded) {
   let published = null
   let landing = null
   let cancelled = null
+  let streamed = null
+  let streamRead = null
+  const failed = Promise.withResolvers()
   const mirror = await create(t, source.key, {
     isTrusted: () => true,
     close(view) {
@@ -1366,6 +1371,25 @@ async function stalledApply(t, superseded) {
         const w = view.write()
         w.tryPut(b4a.from('partial'), b4a.from('discard me'))
         await w.flush()
+
+        if (stream) {
+          const rs = view.createReadStream({ highWaterMark: 0 })
+          const it = rs[Symbol.asyncIterator]()
+          const rsClosed = new Promise((resolve) => rs.once('close', resolve))
+          streamed = await it.next()
+          stalled.resolve()
+          await closed.promise
+          await rsClosed
+          try {
+            await it.next()
+            streamRead = 'resolved'
+          } catch (err) {
+            streamRead = err.code
+            throw err
+          }
+          return
+        }
+
         stalled.resolve()
         await closed.promise
         try {
@@ -1386,6 +1410,7 @@ async function stalledApply(t, superseded) {
     }
   })
   t.teardown(replicate(source, mirror))
+  if (stream) mirror.on('error', (err) => failed.resolve(err))
   const moved = new Promise((resolve) => mirror.once('move-to', resolve))
   await source.append(encode({ init: true }))
   await sync(source, mirror)
@@ -1396,7 +1421,13 @@ async function stalledApply(t, superseded) {
   // empty nodes raise the fast-forward gap without writing to the view
   for (let i = 0; i < 40 && !closeCount; i++) await source.append(b4a.alloc(0))
   await within(closed.promise, 15000)
-  if (!superseded) await within(moved, 15000)
+  if (!superseded) {
+    if (stream) {
+      await within(Promise.race([moved, failed.promise.then((err) => Promise.reject(err))]), 15000)
+    } else {
+      await within(moved, 15000)
+    }
+  }
   await within(mirror.updated(), 15000)
   if (!superseded) {
     t.ok(landing, 'the landing reported a view change')
@@ -1419,7 +1450,13 @@ async function stalledApply(t, superseded) {
   await source.append(encode({ fresh: true }))
   await within(sync(source, mirror), 15000)
   t.is(closeCount, 1, 'the stalled view was closed once')
-  t.is(cancelled, 'REQUEST_CANCELLED', 'the pending apply read was cancelled')
+  if (stream) {
+    t.ok(streamed && !streamed.done, 'the stream yielded an entry before retirement')
+    t.is(streamRead, 'STREAM_DESTROYED', 'the retired read stream was destroyed')
+    t.absent(mirror.getLastError(), 'no error was recorded')
+  } else {
+    t.is(cancelled, 'REQUEST_CANCELLED', 'the pending apply read was cancelled')
+  }
   t.not(mirror._applyState.view, stalledView, 'the replacement state opened a fresh view')
   t.ok(mirror._applyState.host !== stalledHost, 'later writes used a fresh host')
   t.absent(await mirror.view.get(b4a.from('partial')), 'the partial write was discarded')

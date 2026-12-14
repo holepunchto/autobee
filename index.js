@@ -1571,7 +1571,9 @@ module.exports = class Autobee extends ReadyResource {
         await state.apply(batch, userBatch)
       } catch (err) {
         if (err === INTERRUPT || state.closing === null || this.closing !== null) throw err
-        if (!err || err.code !== 'REQUEST_CANCELLED') throw err
+        if (!err || (err.code !== 'REQUEST_CANCELLED' && err.code !== 'STREAM_DESTROYED')) {
+          throw err
+        }
         safetyCatch(err)
       }
 
