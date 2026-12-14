@@ -66,9 +66,11 @@ module.exports = class Autobee extends ReadyResource {
         await this._bootGuard.ready()
       },
       getEncryptionProvider: this.getViewEncryption,
-      mappings: true
+      mappings: true,
+      view: true
     })
 
+    this._beeStore = beeStore
     this.store = store
 
     this.key = key ? ID.decode(key) : null
@@ -463,9 +465,9 @@ module.exports = class Autobee extends ReadyResource {
     if (this.bootstrap) await this.bootstrap.close()
 
     try {
+      await Promise.all([this._workingBee.close(), this.bee.close()])
       await Promise.all([this._applyState.close(), ...this._applyCloses])
-      await this._workingBee.close()
-      await this.bee.close()
+      await this._beeStore.close()
     } catch (err) {
       safetyCatch(err)
     }
@@ -1406,10 +1408,8 @@ module.exports = class Autobee extends ReadyResource {
   }
 
   async _bumpPendingWriters({ local = false } = {}) {
-    // a retired state whose fast-forward is gone rolls back and retries
     if (this._applyState.closing !== null && !this.closing && this._nextFastForward() === null) {
       await this.system.reset()
-      this._workingBee.move(this.system.view)
       await this._replaceApplyState()
       if (!this.closing) this.trusted.resume()
     }
@@ -1483,7 +1483,6 @@ module.exports = class Autobee extends ReadyResource {
     return this._processBatches([batch], false)
   }
 
-  // retire on the moved working bee, unless shutting down
   async _replaceApplyState() {
     const old = this._applyState
     const closing = old.close()
@@ -1492,9 +1491,12 @@ module.exports = class Autobee extends ReadyResource {
     closing.then(release, release)
     if (this.closing) return
 
-    // let the close hook scheduled by close() start before reopening the same bee
+    // the close hook can wait for this drain, so only wait for it to start
     await null
-    if (!this.closing) this._applyState = new ApplyState(this, this._workingBee)
+    if (this.closing) return
+
+    this._workingBee = this.bee.checkout({ ...this.system.view, writable: true })
+    this._applyState = new ApplyState(this, this._workingBee)
   }
 
   // false when a ready fast-forward took over before all of it was applied
@@ -1568,8 +1570,8 @@ module.exports = class Autobee extends ReadyResource {
       try {
         await state.apply(batch, userBatch)
       } catch (err) {
-        // ours only if a landing retired the view it was reading
         if (err === INTERRUPT || state.closing === null || this.closing !== null) throw err
+        if (!err || err.code !== 'REQUEST_CANCELLED') throw err
         safetyCatch(err)
       }
 
@@ -1734,7 +1736,6 @@ module.exports = class Autobee extends ReadyResource {
       // a bump that applied a batch flags the update itself
     }
 
-    // a retired pass settles by landing or recovery first, then flushes fresh
     if (this._applyState.closing !== null || this.trusted.paused) {
       if (this.closing === null) this.bumpSoon()
       return false
@@ -1828,7 +1829,6 @@ module.exports = class Autobee extends ReadyResource {
       if (this.system.migration) await this._runMigration()
 
       this.bee.move(this.system.view)
-      this._workingBee.move(this.system.view)
       await this._replaceApplyState()
     } finally {
       if (!this.closing) this.trusted.resume()

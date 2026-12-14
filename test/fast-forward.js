@@ -1343,6 +1343,9 @@ async function stalledApply(t, superseded) {
   let closeCount = 0
   let stalledView = null
   let stalledHost = null
+  let published = null
+  let landing = null
+  let cancelled = null
   const mirror = await create(t, source.key, {
     isTrusted: () => true,
     close(view) {
@@ -1351,16 +1354,33 @@ async function stalledApply(t, superseded) {
       if (superseded) mirror.moveTo({ key: unserved.key, length: 1 })
       return mirror.updated()
     },
+    update(view, changes) {
+      const change = changes.get('view')
+      if (!change.incremental) landing = change
+    },
     async apply(nodes, view, host) {
       if (stalledHost === null && nodes.some((n) => decode(n.value).stale)) {
         stalledView = view
         stalledHost = host
+        published = view.head()
         const w = view.write()
         w.tryPut(b4a.from('partial'), b4a.from('discard me'))
         await w.flush()
         stalled.resolve()
         await closed.promise
-        throw new Error('view closed')
+        try {
+          await within(
+            view.context.local.get(view.context.local.length, {
+              wait: true,
+              activeRequests: view.config.activeRequests
+            }),
+            2000
+          )
+        } catch (err) {
+          cancelled = err.code
+          throw err
+        }
+        throw new Error('the pending apply read resolved')
       }
       await applyNodes(nodes, view, host)
     }
@@ -1378,6 +1398,14 @@ async function stalledApply(t, superseded) {
   await within(closed.promise, 15000)
   if (!superseded) await within(moved, 15000)
   await within(mirror.updated(), 15000)
+  if (!superseded) {
+    t.ok(landing, 'the landing reported a view change')
+    t.alike(landing.from, published, 'from is the previously published head')
+    t.alike(landing.to, mirror.view.head(), 'to is the landed head')
+    const opened = mirror.openView(landing.from)
+    t.absent(await opened.view.get(b4a.from('partial')), 'from cannot read the partial write')
+    await opened.close()
+  }
   await mirror.append(b4a.alloc(0))
   const op = await mirror.writers.localWriter.getLatest()
   const advertised = op.views && mirror.openViewAt({ op })
@@ -1391,7 +1419,8 @@ async function stalledApply(t, superseded) {
   await source.append(encode({ fresh: true }))
   await within(sync(source, mirror), 15000)
   t.is(closeCount, 1, 'the stalled view was closed once')
-  t.is(mirror._applyState.view, stalledView, 'the replacement state reused the raw bee view')
+  t.is(cancelled, 'REQUEST_CANCELLED', 'the pending apply read was cancelled')
+  t.not(mirror._applyState.view, stalledView, 'the replacement state opened a fresh view')
   t.ok(mirror._applyState.host !== stalledHost, 'later writes used a fresh host')
   t.absent(await mirror.view.get(b4a.from('partial')), 'the partial write was discarded')
   t.absent(mirror.closed, 'the db stayed open')
@@ -1428,7 +1457,7 @@ test('a retired local-only pass defers its prefix flush', async function (t) {
         stage = 2
         for (let i = 0; i < 40; i++) await source.append(b4a.alloc(0))
         await within(closed.promise, 15000)
-        throw new Error('view closed')
+        return
       }
       await apply(nodes, view, host)
     }
@@ -1462,4 +1491,123 @@ test('an explicit apply interrupt still emits the interrupt event', async functi
   auto.append(encode({ value: 'x' })).catch(() => {})
   t.is(await within(interrupted, 10000), 'waiting', 'the interrupt reason was emitted')
   t.absent(auto.closed, 'the db stayed open')
+})
+
+test('an idle move keeps the backing store open with identity view hooks', async function (t) {
+  const auto = await create(t, {
+    open: (bee) => bee,
+    close: (view) => view.close()
+  })
+  const errors = []
+  auto.on('error', (err) => errors.push(err))
+
+  await auto.append(encode({ value: 'before' }))
+  await within(auto.updated(), 15000)
+
+  await moveTo(auto, { key: auto.local.key, length: auto.local.length })
+
+  await auto.append(encode({ value: 'after' }))
+  await within(auto.updated(), 15000)
+  const node = await auto.view.get(b4a.from('latest'))
+
+  t.is(errors.length, 0, 'the idle move did not error')
+  t.absent(auto.getLastError(), 'no error was recorded')
+  t.absent(auto.closed, 'the db stayed open')
+  t.alike(node && node.value, encode({ value: 'after' }), 'the view is readable after the move')
+})
+
+test('close cancels a pending update read before joining retired hooks', async function (t) {
+  const big = b4a.alloc(256 * 1024, 1)
+  const source = await create(t, {
+    async apply(nodes, view, host) {
+      await apply(nodes, view, host)
+      if (nodes.some((n) => decode(n.value).big)) {
+        const w = view.write()
+        w.tryPut(b4a.from('big'), big)
+        await w.flush()
+      }
+    }
+  })
+  await source.append(encode({ big: true }))
+  for (let i = 0; i < 20; i++) await source.append(encode({ value: i }))
+
+  let unreplicate = null
+  let applyView = null
+  let retired = false
+  let readOutcome = 'not-started'
+  const waiting = Promise.withResolvers()
+  const mirror = await create(t, source.key, {
+    isTrusted: () => true,
+    fastForward: { conservative: false },
+    apply(nodes, view, host) {
+      applyView = view
+      return apply(nodes, view, host)
+    },
+    close(view) {
+      if (view === applyView && !retired) {
+        retired = true
+        return mirror.updated()
+      }
+    },
+    async update(view, changes) {
+      if (changes.get('view').incremental) return
+      await unreplicate()
+      view.core.onwait = () => waiting.resolve()
+      readOutcome = 'pending'
+      try {
+        await view.get(b4a.from('big'))
+        readOutcome = 'resolved'
+      } catch (err) {
+        readOutcome = 'rejected:' + err.code
+        throw err
+      }
+    }
+  })
+  unreplicate = replicate(source, mirror)
+
+  await within(waiting.promise, 15000)
+
+  let closed = false
+  const closing = mirror.close()
+  const result = await within(
+    closing.then(() => {
+      closed = true
+    }),
+    2000
+  ).catch(async (err) => {
+    // cancel the read so a failed run cannot hold teardown up
+    mirror.view.close().catch(() => {})
+    await closing.catch(() => {})
+    return err
+  })
+
+  t.absent(result instanceof Error, 'close did not wait on the pending update read')
+  t.ok(closed, 'close settled without serving the missing block')
+  t.is(readOutcome, 'rejected:REQUEST_CANCELLED', 'the pending update read was cancelled')
+})
+
+test('an apply error on a retired state reaches error and closes the db', async function (t) {
+  const sentinel = new Error('apply failed after retirement')
+  let thrown = false
+  const auto = await create(t, {
+    apply(nodes, view, host) {
+      if (!thrown) {
+        thrown = true
+        auto._applyState.close()
+        throw sentinel
+      }
+      return apply(nodes, view, host)
+    }
+  })
+  const errors = []
+  auto.on('error', (err) => errors.push(err))
+
+  await auto.append(encode({ value: 'x' }))
+  await within(auto.updated(), 15000)
+  await within(auto.close(), 15000)
+
+  t.is(errors.length, 1, 'the error event was emitted')
+  t.is(errors[0], sentinel, 'with the application error')
+  t.is(auto.getLastError(), sentinel, 'the last error was recorded')
+  t.ok(auto.closed, 'the db closed')
 })
