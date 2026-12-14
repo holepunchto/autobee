@@ -83,7 +83,6 @@ Options:
   mostRecentTrusted (target, reference) {}, // the head we vouch for, see Fast-forward
   warmup (view) {},              // prepare a candidate view, see Fast-forward
   ackThreshold: 32,              // flushes we may fall behind before acking, see Acking
-  preserveHints: true,           // hold the boot cursor for unapplied work, see Wakeup hints
   fastForward: {}                // see Fast-forward
 }
 ```
@@ -313,9 +312,9 @@ The head's key is trusted from then on.
 
 Data can land on a writer's core while the db is closed, with nothing to tell it on the next open. So the db records when it last drained its hints, and on open asks the store for every core in the group written to since, hinting each one again.
 
-That cursor only moves when everything the db knows about has been applied. A writer whose blocks no peer serves is never applied, so it holds the cursor where it is, and every open replays the whole group from that point - which grows, and never shrinks.
+That cursor always moves, so a writer the db knows is ahead of what it applied - one whose blocks no peer serves, say - would be forgotten by it. Those are stored on their own instead, as the key and length of the latest 64, and hinted again on the next open. Only heads are stored: a writer another unapplied writer links is found again through it.
 
-`preserveHints: false` moves the cursor regardless. The trade is that work left unapplied at that point is no longer hinted on the next open, so it waits for a peer to announce the writer again instead.
+The list is rewritten on every drain from the writers still behind, so a writer leaves it once it is applied up to the length known, is linked by another, is found invalid, or is dropped as untrusted. A writer still behind two days after it was first stored is given up on, and past 64 the oldest go first. Either way it waits for a peer to announce it again.
 
 ### Acking
 

@@ -199,7 +199,7 @@ test('wakeup - previous drain', async function (t) {
   await local.ready()
 
   const buf = await local.getUserData('autobee/previous-drain')
-  t.is(encoding.decodePreviousDrain(buf), previousDrain)
+  t.is(encoding.decodePreviousDrain(buf).timestamp, previousDrain)
 })
 
 test('wakeup - previous drain does not skip an unapplied writer', async function (t) {

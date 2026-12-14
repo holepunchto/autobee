@@ -96,7 +96,6 @@ module.exports = class Autobee extends ReadyResource {
     this.bee = bee.snapshot()
     this.view = ApplyView.open(this.bee, this)
     this.optimistic = handlers.optimistic !== false // TODO: should default to false instead
-    this.preserveHints = handlers.preserveHints !== false
 
     this.name = name // for debugging
 
@@ -173,7 +172,7 @@ module.exports = class Autobee extends ReadyResource {
     this.wakeupCapability = null
     this._wakeup = new Wakeup(this, handlers)
     this.previousDrain = 0
-    this._storedPreviousDrain = 0
+    this._bootHeads = null
 
     this._catchupMigratedNodes = null
     this._migrating = false
@@ -275,7 +274,7 @@ module.exports = class Autobee extends ReadyResource {
       this.id = result.bootstrap.core.id
       this.encryptionKey = result.encryptionKey
       this.previousDrain = result.previousDrain
-      this._storedPreviousDrain = result.previousDrain
+      this._bootHeads = result.unappliedHeads
       this.local = result.local
 
       if (this.encrypted && this.encryptionKey === null) {
@@ -868,6 +867,11 @@ module.exports = class Autobee extends ReadyResource {
       this._wakeup.hint({ key: head.key, length: head.length || 1 })
     }
 
+    if (this._bootHeads !== null) {
+      this.writers.restoreUnapplied(this._bootHeads)
+      this._bootHeads = null
+    }
+
     if (this._remapper !== null && this._remapper.mappings !== null && !this._remapFailed) {
       await this._finishRemap()
     }
@@ -1008,7 +1012,8 @@ module.exports = class Autobee extends ReadyResource {
   }
 
   async _flushWakeup() {
-    await this._applyWakeupHints()
+    const hints = await this._applyWakeupHints()
+    if (hints.length) await this._storeDrain()
   }
 
   // the writers inflate the heads they vouch for, the best landed one is ours
@@ -1539,29 +1544,18 @@ module.exports = class Autobee extends ReadyResource {
     for (const { key } of changed) this.writers.changed(key)
   }
 
-  _hasUnappliedWriters() {
-    for (const w of this.writers.active.values()) {
-      if (w === this.writers.localWriter || w.isFrozen) continue
-      // tracked but not opened yet: nothing has been read from it, so it counts
-      if (w.core === null || w.length < w.core.length) return true
-    }
-
-    return false
+  _storeDrain() {
+    return this.local.setUserData(
+      'autobee/previous-drain',
+      encoding.encodePreviousDrain({
+        timestamp: this.previousDrain,
+        heads: this.writers.unappliedHeads()
+      })
+    )
   }
 
   async _storeBoot() {
-    const proms = []
-
-    if (!this.preserveHints || !this._hasUnappliedWriters()) {
-      this._storedPreviousDrain = this.previousDrain
-    }
-
-    proms.push(
-      this.local.setUserData(
-        'autobee/previous-drain',
-        encoding.encodePreviousDrain(this._storedPreviousDrain)
-      )
-    )
+    const proms = [this._storeDrain()]
 
     const boot = this.system.bootRecord()
     if (boot) {
