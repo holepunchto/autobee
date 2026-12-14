@@ -539,3 +539,27 @@ test('untrusted-writers - a freed slot promotes a waiting trusted writer', async
   t.absent(auto.writers.get(trusted).fastForwardOnly, 'the freed slot promoted it')
   t.is(auto.writers.active.size, 3, 'and promoting it allocated nothing')
 })
+
+test('untrusted-writers - the fast-forward-only count tracks the flag', async function (t) {
+  const [a, b] = randomWriters(2)
+
+  const auto = await create(t, { isTrusted: () => true })
+  await auto.append(encode({ init: true }))
+  await auto.update()
+
+  const flagged = () => [...auto.writers.active.values()].filter((w) => w.fastForwardOnly).length
+
+  auto.writers.maxUntrustedWriters = 1
+
+  auto.writers.wakeup(a, 1)
+  auto.writers.wakeup(b, 1)
+  t.is(auto.writers.fastForwardOnlyWriters, flagged(), 'the count matches past the cap')
+
+  auto.writers.maxUntrustedWriters = 4
+  auto.writers.wakeup(a, 2)
+  t.is(auto.writers.fastForwardOnlyWriters, flagged(), 'and after a promotion')
+
+  await auto.writers.get(b).close()
+  t.is(auto.writers.fastForwardOnlyWriters, flagged(), 'and after a close')
+  t.is(auto.writers.fastForwardOnlyWriters, 0, 'nothing is left counted')
+})
