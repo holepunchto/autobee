@@ -248,13 +248,8 @@ module.exports = class Autobee extends ReadyResource {
     if (this._ackHolds === 0 && (this._acking || this._forceAck)) this.bumpSoon()
   }
 
-  async isLocalTrusted() {
-    const epoch = this.trusted.epoch
-    const trusted = await this.trusted.isTrusted(this.local.key, this._workingView.view)
-
-    // a lookup from before an undo does not decide the local writer
-    if (epoch !== this.trusted.epoch && !this.trusted.isPinned(this.local.key)) return false
-    return trusted
+  isLocalTrusted() {
+    return this.trusted.isTrusted(this.local.key, this._workingView.view)
   }
 
   async _updateAcking() {
@@ -503,12 +498,6 @@ module.exports = class Autobee extends ReadyResource {
   openView(head, { timeout } = {}) {
     const bee = this.bee.checkout({ key: head.key, length: head.length, timeout })
     return new ApplyView(bee, this)
-  }
-
-  // a stable read of the working view: the live one is moved in place under a
-  // caller that holds it, and closing this one tears down the reads it started
-  openWorkingView({ timeout } = {}) {
-    return new ApplyView(this._workingBee.snapshot({ timeout }), this)
   }
 
   openCore(key) {
@@ -1449,13 +1438,7 @@ module.exports = class Autobee extends ReadyResource {
 
     if (t.undo) {
       this.stats.undos++
-      this.trusted.pause()
       t.view = await this.system.undo(t.undo)
-
-      // the restored view is current before trust can decide again; the caller's
-      // repeat of this move is a no-op, including for hyperbee2's empty root
-      this._workingBee.move(t.view)
-      this.trusted.resume()
       await this.writers.moved()
     }
 
@@ -1568,8 +1551,7 @@ module.exports = class Autobee extends ReadyResource {
   async _storeBoot() {
     const proms = []
 
-    // a hint still waiting on its exemption would be lost by a restart
-    if (!this._hasUnappliedWriters() && !this.writers.hasPendingExemptions()) {
+    if (!this._hasUnappliedWriters()) {
       this._storedPreviousDrain = this.previousDrain
     }
 
@@ -1765,20 +1747,12 @@ module.exports = class Autobee extends ReadyResource {
     const from = this.system.bee.head()
     const to = head
 
-    // a landing replaces the view: while paused only pinned keys grant trust,
-    // settled positives are kept by keepCached to serve again after resume
-    this.trusted.pause({ keepCached: true })
+    this.system.bee.move(head)
+    await this.system.reset()
+    if (this.system.migration) await this._runMigration()
 
-    try {
-      this.system.bee.move(head)
-      await this.system.reset()
-      if (this.system.migration) await this._runMigration()
-
-      this.bee.move(this.system.view)
-      this._workingBee.move(this.system.view)
-    } finally {
-      this.trusted.resume()
-    }
+    this.bee.move(this.system.view)
+    this._workingBee.move(this.system.view)
 
     if (this.system.version < MAPPED_AUTOBEE_VERSION) this.remapped = false
     this._remapFailed = false
