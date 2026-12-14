@@ -310,11 +310,11 @@ The head's key is trusted from then on.
 
 ### Wakeup hints
 
-Data can land on a writer's core while the db is closed, with nothing to tell it on the next open. So the db records when it last drained its hints, and on open asks the store for every core in the group written to since, hinting each one again.
+A wakeup hint tells the db that a writer has new data. Peers send them to each other while connected, and `db.wakeup` lets you pass one in yourself.
 
-That cursor always moves, so a writer the db knows is ahead of what it applied - one whose blocks no peer serves, say - would be forgotten by it. Those are stored on their own instead, as the key and length of the latest 64, and hinted again on the next open. Only heads are stored: a writer another unapplied writer links is found again through it.
+Across restarts the db picks up where it left off: writers that received data while it was closed, and writers it had not caught up with yet, are hinted again when it opens.
 
-The list is rewritten on every drain from the writers still behind, so a writer leaves it once it is applied up to the length known, is linked by another, is found invalid, or is dropped as untrusted. A writer still behind two days after it was first stored is given up on, and past 64 the oldest go first. Either way it waits for a peer to announce it again.
+At most 64 writers are remembered this way, and a writer the db still cannot catch up with after two days is forgotten. A forgotten writer is picked up again as soon as a peer announces it.
 
 ### Acking
 
