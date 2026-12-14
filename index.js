@@ -1530,8 +1530,13 @@ module.exports = class Autobee extends ReadyResource {
     if (this._hasApply && (await this.system.canApply(batch[0].key, optimistic))) {
       this.stats.applies++
       this._host.applying = batch
+      const view = this._workingView.view
       try {
         await this._workingView.apply(userBatch)
+      } catch (err) {
+        // ours only if the view it was reading was cancelled under it
+        if (this._workingView.view === view) throw err
+        safetyCatch(err)
       } finally {
         this._host.applying = null
       }
