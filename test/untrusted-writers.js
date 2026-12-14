@@ -515,3 +515,27 @@ test('untrusted-writers - an undo keeps what was trusted', async function (t) {
     t.ok(auto.trusted.trusted.get(b4a.toHex(key)), 'the answer is still cached')
   }
 })
+
+test('untrusted-writers - a freed slot promotes a waiting trusted writer', async function (t) {
+  const [a, b, trusted] = randomWriters(3)
+
+  const auto = await create(t, { isTrusted: (key) => b4a.equals(key, trusted) })
+  await auto.append(encode({ init: true }))
+  await auto.update()
+
+  // the local writer is ordinary too, so three fills a cap of three
+  auto.writers.maxUntrustedWriters = 3
+
+  auto.writers.wakeup(a, 1)
+  auto.writers.wakeup(b, 1)
+  t.is(auto.writers.active.size, 3, 'the cap is full of ordinary writers')
+
+  auto.writers.wakeup(trusted, 1)
+  t.ok(auto.writers.get(trusted).fastForwardOnly, 'the trusted writer only triggers a ff')
+
+  await auto.writers.get(a).close()
+
+  auto.writers.wakeup(trusted, 2)
+  t.absent(auto.writers.get(trusted).fastForwardOnly, 'the freed slot promoted it')
+  t.is(auto.writers.active.size, 3, 'and promoting it allocated nothing')
+})
