@@ -83,6 +83,7 @@ Options:
   mostRecentTrusted (target, reference) {}, // the head we vouch for, see Fast-forward
   warmup (view) {},              // prepare a candidate view, see Fast-forward
   ackThreshold: 32,              // flushes we may fall behind before acking, see Acking
+  preserveHints: true,           // hold the boot cursor for unapplied work, see Wakeup hints
   fastForward: {}                // see Fast-forward
 }
 ```
@@ -160,7 +161,7 @@ s1.pipe(s2).pipe(s1)
 
 #### `db.wakeup({ key, length })`
 
-Hint that a new writer core is available at `key` with at least `length` entries. Used to wake up replication when you learn about a peer out of band.
+Hint that a new writer core is available at `key` with at least `length` entries. Used to wake up replication when you learn about a peer out of band, see Wakeup hints.
 
 #### `await db.setLocal(key, [options])`
 
@@ -307,6 +308,14 @@ Fast-forward onto an oplog head, ignoring the usual distance and conservative ch
 The db lands on the first head of that writer at or past `length`, not on its newest. While a move has not landed no other fast-forward runs.
 
 The head's key is trusted from then on.
+
+### Wakeup hints
+
+Data can land on a writer's core while the db is closed, with nothing to tell it on the next open. So the db records when it last drained its hints, and on open asks the store for every core in the group written to since, hinting each one again.
+
+That cursor only moves when everything the db knows about has been applied. A writer whose blocks no peer serves is never applied, so it holds the cursor where it is, and every open replays the whole group from that point - which grows, and never shrinks.
+
+`preserveHints: false` moves the cursor regardless. The trade is that work left unapplied at that point is no longer hinted on the next open, so it waits for a peer to announce the writer again instead.
 
 ### Acking
 
