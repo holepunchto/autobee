@@ -815,3 +815,85 @@ test('writer-management - unadded local writer with oplog at genesis does not li
   t.is(result, 'updated', 'update settles')
   t.ok(b.system.isGenesis(), 'nothing was applied')
 })
+
+const WRITERS = 3
+
+test('writer-management - a writer nobody serves pins the boot cursor', async function (t) {
+  const admin = await create(t)
+  const writers = []
+
+  for (let i = 0; i < WRITERS; i++) {
+    const w = await create(t, admin.key)
+    await admin.append(encode({ addWriter: w.local.id, weight: 1 }))
+    writers.push(w)
+  }
+
+  await replicateAndSync(admin, ...writers)
+  for (const w of writers) await w.append(encode({ value: 'v' }))
+  await replicateAndSync(admin, ...writers)
+
+  const system = admin.system.bee.head()
+  const view = admin.system.view
+  const withheld = writers[WRITERS - 1].local.key
+
+  // the withheld core is still added, so its length replicates without its blocks
+  const dir = await t.tmp()
+  const store = new Corestore(dir + '/mirror', { manifestVersion: 2 })
+  t.teardown(() => store.close())
+
+  const served = [admin.local.key, system.key, view.key, ...writers.map((w) => w.local.key)]
+  const cores = served.map((key) => store.get({ key }))
+  await Promise.all(cores.map((c) => c.ready()))
+
+  const s1 = admin.store.replicate(true)
+  const s2 = store.replicate(false)
+  s1.pipe(s2).pipe(s1)
+
+  for (const core of cores) {
+    await core.update({ wait: true })
+    if (b4a.equals(core.key, withheld)) continue
+    await core.download({ start: 0, end: core.length }).done()
+  }
+
+  const held = cores.find((c) => b4a.equals(c.key, withheld))
+  t.ok(held.length > 0, 'the withheld oplog is known')
+  t.is(held.contiguousLength, 0, 'but has no blocks')
+
+  s1.destroy()
+  s2.destroy()
+  await Promise.all(cores.map((c) => c.close()))
+
+  const mirror = await create(t, admin.key)
+  const s3 = store.replicate(true)
+  const s4 = mirror.store.replicate(false)
+  s3.pipe(s4).pipe(s3)
+  t.teardown(() => {
+    s3.destroy()
+    s4.destroy()
+  })
+
+  await mirror.update()
+  await waitFor(() => mirror.writers.get(withheld) !== null)
+
+  const stalled = mirror.writers.get(withheld)
+  t.ok(stalled.length < stalled.core.length, 'blocks it knows of but cannot fetch')
+
+  const stored = () =>
+    mirror.local
+      .getUserData('autobee/previous-drain')
+      .then((buf) => encoding.decodePreviousDrain(buf))
+
+  const before = await stored()
+
+  mirror.previousDrain = Date.now()
+  await mirror._storeBoot()
+
+  t.ok(mirror._hasUnappliedWriters(), 'the mirror never looks settled')
+  t.is(await stored(), before, 'so the boot cursor cannot advance')
+
+  mirror.preserveHints = false
+  await mirror._storeBoot()
+
+  t.ok(mirror._hasUnappliedWriters(), 'the writer is still stalled')
+  t.is(await stored(), mirror.previousDrain, 'but the cursor advanced past it')
+})
