@@ -836,8 +836,7 @@ test('writer-management - a writer nobody serves pins the boot cursor', async fu
   const view = admin.system.view
   const withheld = writers[WRITERS - 1].local.key
 
-  // a store that holds everything but the last writer's oplog. It still adds
-  // that core, so the proof of its length replicates without its blocks
+  // the withheld core is still added, so its length replicates without its blocks
   const dir = await t.tmp()
   const store = new Corestore(dir + '/mirror', { manifestVersion: 2 })
   t.teardown(() => store.close())
@@ -891,4 +890,10 @@ test('writer-management - a writer nobody serves pins the boot cursor', async fu
 
   t.ok(mirror._hasUnappliedWriters(), 'the mirror never looks settled')
   t.is(await stored(), before, 'so the boot cursor cannot advance')
+
+  mirror.preserveHints = false
+  await mirror._storeBoot()
+
+  t.ok(mirror._hasUnappliedWriters(), 'the writer is still stalled')
+  t.is(await stored(), mirror.previousDrain, 'but the cursor advanced past it')
 })

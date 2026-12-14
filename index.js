@@ -96,6 +96,7 @@ module.exports = class Autobee extends ReadyResource {
     this.bee = bee.snapshot()
     this.view = ApplyView.open(this.bee, this)
     this.optimistic = handlers.optimistic !== false // TODO: should default to false instead
+    this.preserveHints = handlers.preserveHints !== false
 
     this.name = name // for debugging
 
@@ -1551,7 +1552,7 @@ module.exports = class Autobee extends ReadyResource {
   async _storeBoot() {
     const proms = []
 
-    if (!this._hasUnappliedWriters()) {
+    if (!this.preserveHints || !this._hasUnappliedWriters()) {
       this._storedPreviousDrain = this.previousDrain
     }
 
