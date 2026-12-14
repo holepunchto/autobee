@@ -1013,7 +1013,8 @@ module.exports = class Autobee extends ReadyResource {
 
   async _flushWakeup() {
     const hints = await this._applyWakeupHints()
-    if (hints.length) await this._storeDrain()
+    // what we applied is not in the stored boot head yet, so its heads have to stay
+    if (hints.length && !this._needsUpdate) await this._storeDrain()
   }
 
   // the writers inflate the heads they vouch for, the best landed one is ours
