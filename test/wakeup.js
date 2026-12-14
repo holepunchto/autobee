@@ -288,6 +288,84 @@ test('wakeup - previous drain does not skip an unknown optimistic writer', async
   t.ok(info && info.length === auto4.local.length, 'auto4 node applied after reopen')
 })
 
+test('wakeup - previous drain moves past a writer with no local blocks', async function (t) {
+  const dir = await t.tmp()
+
+  const auto1 = await create(t)
+  const auto2 = await create(t, auto1.key)
+  const auto3 = await create(t, auto1.key, { storage: dir })
+
+  await auto1.append(encode({ addWriter: auto2.local.id, weight: 1 }))
+  await replicateAndSync(auto1, auto2, auto3)
+
+  await auto2.append(encode({ hello: 'world' }))
+
+  const group = auto3.wakeupCapability.discoveryKey
+  await auto3.close()
+
+  const store = new Corestore(dir, { manifestVersion: 2 })
+  const core = store.get({ key: auto2.local.key, group })
+  await core.ready()
+  const done = replicate(auto2.local, core)
+  await core.update({ wait: true })
+  await done()
+  t.is(core.length, 1)
+  t.is(core.contiguousLength, 0)
+  await store.close()
+
+  const reopened = await create(t, auto1.key, { storage: dir })
+  await reopened.update()
+
+  const buf = await reopened.local.getUserData('autobee/previous-drain')
+  t.is(encoding.decodePreviousDrain(buf), reopened.previousDrain)
+})
+
+test('wakeup - previous drain does not skip an optimistic writer with no local blocks', async function (t) {
+  const dir = await t.tmp()
+
+  const auto1 = await create(t)
+  const auto3 = await create(t, auto1.key, { storage: dir })
+  const auto4 = await create(t, auto1.key)
+
+  await auto1.append(encode({ hello: 'world' }))
+  await replicateAndSync(auto1, auto3, auto4)
+
+  await auto4.append(encode({ hello: 'optimistic' }), { optimistic: true })
+
+  const mirror = new Corestore(await t.tmp())
+  t.teardown(() => mirror.close())
+  const mirrorCore = mirror.get({ key: auto4.local.key })
+  await mirrorCore.ready()
+  const mirrorDone = replicate(auto4.local, mirrorCore)
+  await mirrorCore.download({ start: 0, end: auto4.local.length }).done()
+  await mirrorDone()
+
+  const group = auto3.wakeupCapability.discoveryKey
+  await auto3.close()
+
+  const store = new Corestore(dir, { manifestVersion: 2 })
+  const core = store.get({ key: auto4.local.key, group })
+  await core.ready()
+  const done = replicate(auto4.local, core)
+  await core.update({ wait: true })
+  await done()
+  t.is(core.contiguousLength, 0)
+  await store.close()
+
+  const headOnly = await create(t, auto1.key, { storage: dir })
+  await headOnly.update()
+  t.ok(headOnly.writers.has(b4a.toString(auto4.local.key, 'hex')), 'auto4 is opened on boot')
+  await headOnly.close()
+
+  const reopened = await create(t, auto1.key, { storage: dir })
+  replicate(reopened, mirror)
+
+  await waitFor(async () => {
+    const info = await reopened.system.get(auto4.local.key)
+    return info !== null
+  })
+})
+
 test('wakeup - handle malicious wakeup', async function (t) {
   const auto1 = await create(t)
   await auto1.append(encode({ hello: 'world' }))

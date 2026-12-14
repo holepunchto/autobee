@@ -988,7 +988,12 @@ async function storedDrain(auto) {
   return buf === null ? 0 : encoding.decodePreviousDrain(buf)
 }
 
-test('untrusted-writers - the boot cursor does not pass an unresolved exemption', async function (t) {
+async function storedPendingHints(auto) {
+  const buf = await auto.local.getUserData('autobee/pending-hints')
+  return buf === null ? [] : encoding.decodePendingHints(buf)
+}
+
+test('untrusted-writers - the boot cursor keeps an unresolved exemption for the next boot', async function (t) {
   const key = crypto.keyPair().publicKey
 
   let resolveLookup = null
@@ -1012,16 +1017,18 @@ test('untrusted-writers - the boot cursor does not pass an unresolved exemption'
   auto.previousDrain = 1000
   await auto._storeBoot()
   t.is(await storedDrain(auto), 1000, 'a settled cursor persists')
+  t.alike(await storedPendingHints(auto), [], 'with nothing pending')
 
   auto.writers.wakeup(key, 3)
   await started
 
   auto.previousDrain = 2000
   await auto._storeBoot()
-  t.is(await storedDrain(auto), 1000, 'an unresolved exemption holds the cursor')
+  t.is(await storedDrain(auto), 2000, 'the cursor moves past an unresolved exemption')
+  t.alike(await storedPendingHints(auto), [key], 'which is kept for the next boot')
 
   // capacity frees while the exemption waits: an ordinary hint now tracks the
-  // writer, so its announce cannot be the bump that releases the cursor
+  // writer, so its announce cannot be the bump that drops the kept hint
   auto.writers.maxUntrustedWriters = 2
   auto.writers.wakeup(key, 3)
   await auto.update()
@@ -1031,10 +1038,12 @@ test('untrusted-writers - the boot cursor does not pass an unresolved exemption'
   resolveLookup(true)
 
   await t.execution(
-    waitFor(async () => (await storedDrain(auto)) === 2000),
-    'the cursor advanced'
+    waitFor(async () => {
+      const pending = await storedPendingHints(auto)
+      return pending.length === 0
+    }),
+    'the settled exemption is no longer kept'
   )
-  t.pass('the settled exemption lets the cursor advance')
 })
 
 function trackExemptions(writers) {

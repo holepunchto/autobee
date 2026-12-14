@@ -173,7 +173,7 @@ module.exports = class Autobee extends ReadyResource {
     this.wakeupCapability = null
     this._wakeup = new Wakeup(this, handlers)
     this.previousDrain = 0
-    this._storedPreviousDrain = 0
+    this._pendingHints = []
 
     this._catchupMigratedNodes = null
     this._migrating = false
@@ -280,7 +280,7 @@ module.exports = class Autobee extends ReadyResource {
       this.id = result.bootstrap.core.id
       this.encryptionKey = result.encryptionKey
       this.previousDrain = result.previousDrain
-      this._storedPreviousDrain = result.previousDrain
+      this._pendingHints = result.pendingHints
       this.local = result.local
 
       if (this.encrypted && this.encryptionKey === null) {
@@ -952,7 +952,9 @@ module.exports = class Autobee extends ReadyResource {
   async _drainBootHints() {
     if (!this._notifyHandler) return
 
-    const keys = []
+    const keys = this._pendingHints
+    this._pendingHints = []
+
     for await (const key of this._notifyHandler.updates({ since: this.previousDrain })) {
       keys.push(key)
     }
@@ -1563,28 +1565,34 @@ module.exports = class Autobee extends ReadyResource {
     for (const { key } of changed) this.writers.changed(key)
   }
 
-  _hasUnappliedWriters() {
+  _getPendingHints() {
+    const keys = []
+
     for (const w of this.writers.active.values()) {
       if (w === this.writers.localWriter || w.isFrozen) continue
       // tracked but not opened yet: nothing has been read from it, so it counts
-      if (w.core === null || w.length < w.core.length) return true
+      if (w.core === null || w.length < w.core.length) keys.push(w.key)
     }
 
-    return false
+    for (const record of this.writers.exemptions.values()) keys.push(record.key)
+
+    return keys
   }
 
   async _storeBoot() {
     const proms = []
 
-    // a hint still waiting on its exemption would be lost by a restart
-    if (!this._hasUnappliedWriters() && !this.writers.hasPendingExemptions()) {
-      this._storedPreviousDrain = this.previousDrain
-    }
-
     proms.push(
       this.local.setUserData(
         'autobee/previous-drain',
-        encoding.encodePreviousDrain(this._storedPreviousDrain)
+        encoding.encodePreviousDrain(this.previousDrain)
+      )
+    )
+
+    proms.push(
+      this.local.setUserData(
+        'autobee/pending-hints',
+        encoding.encodePendingHints(this._getPendingHints())
       )
     )
 
