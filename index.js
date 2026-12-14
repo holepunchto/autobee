@@ -32,6 +32,7 @@ const migrations = require('./lib/migrations.js')
 
 const EMPTY_HEAD = { length: 0, key: null }
 const DEFAULT_ACK_THRESHOLD = 32
+const MAX_HINT_CHECKS = 64
 const INTERRUPT = new Error('Apply interrupted')
 
 module.exports = class Autobee extends ReadyResource {
@@ -992,11 +993,18 @@ module.exports = class Autobee extends ReadyResource {
 
   async _filterHints(hints) {
     const results = []
-    const promises = []
+    let promises = []
+
     for (const [hex, length] of hints) {
       const key = b4a.from(hex, 'hex')
       promises.push(this._filterTracked(key, length, results))
+
+      if (promises.length === MAX_HINT_CHECKS) {
+        await Promise.all(promises)
+        promises = []
+      }
     }
+
     await Promise.all(promises)
     return results
   }
