@@ -21,12 +21,12 @@ const { resolveWeight, currentWeight } = require('./lib/witness.js')
 const encoding = require('./lib/encoding.js')
 const { AutobeeEncryption, WriterEncryption, ViewEncryption } = require('./lib/encryption.js')
 const System = require('./lib/system.js')
-const ApplyCalls = require('./lib/apply-calls.js')
 const topo = require('./lib/topo.js')
 const { ActiveWriters } = require('./lib/writers.js')
 const TrustedPeers = require('./lib/trusted.js')
 const { Remapper, recoveryPeersConfigured } = require('./lib/remap.js')
 const ApplyView = require('./lib/apply-view.js')
+const ApplyState = require('./lib/apply-state.js')
 const UpdateChanges = require('./lib/updates.js')
 const migrations = require('./lib/migrations.js')
 
@@ -123,7 +123,8 @@ module.exports = class Autobee extends ReadyResource {
     this._bumpSignal = new Signal()
 
     this._workingBee = bee
-    this._workingView = new ApplyView(this._workingBee, this)
+    this._applyState = new ApplyState(this, this._workingBee)
+    this._applyCloses = new Set()
 
     this._localSystemStart = 0
     this._localSystemLength = 0
@@ -132,7 +133,7 @@ module.exports = class Autobee extends ReadyResource {
     this._ackThreshold = handlers.ackThreshold || DEFAULT_ACK_THRESHOLD
     this._ackFlushes = -1
     this._localViewStart = 0
-    this._localViewLength = 0
+    this._localViewRange = null
 
     this._draining = null
 
@@ -160,7 +161,6 @@ module.exports = class Autobee extends ReadyResource {
     this._approvedPending = new Map()
     this._prefetchingApprovals = false
     this._updateLocalCore = null
-    this._host = new ApplyCalls(this)
     this._notifyHandler = null
 
     this.interrupted = null
@@ -216,6 +216,14 @@ module.exports = class Autobee extends ReadyResource {
 
   get busy() {
     return !!this._draining
+  }
+
+  get _workingView() {
+    return this._applyState
+  }
+
+  get _host() {
+    return this._applyState.host
   }
 
   async _getCorePreload(name) {
@@ -455,7 +463,8 @@ module.exports = class Autobee extends ReadyResource {
     if (this.bootstrap) await this.bootstrap.close()
 
     try {
-      await this._workingView.close()
+      await Promise.all([this._applyState.close(), ...this._applyCloses])
+      await this._workingBee.close()
       await this.bee.close()
     } catch (err) {
       safetyCatch(err)
@@ -922,9 +931,9 @@ module.exports = class Autobee extends ReadyResource {
             this._needsUpdate = true
           }
 
-          await this._flushLocal()
+          const flushed = await this._flushLocal()
 
-          if (!this._interrupting) await this.writers.refresh()
+          if (!this._interrupting && flushed) await this.writers.refresh()
         } finally {
           if (this.bumping === 1) this.bumping = 0
           else this.bumping = 1
@@ -1397,6 +1406,14 @@ module.exports = class Autobee extends ReadyResource {
   }
 
   async _bumpPendingWriters({ local = false } = {}) {
+    // a retired state whose fast-forward is gone rolls back and retries
+    if (this._applyState.closing !== null && !this.closing && this._nextFastForward() === null) {
+      await this.system.reset()
+      this._workingBee.move(this.system.view)
+      await this._replaceApplyState()
+      if (!this.closing) this.trusted.resume()
+    }
+
     if (!local && this._catchupMigratedNodes !== null) {
       const updated = await this._bumpMigratedWriters()
       this._catchupMigratedNodes = null
@@ -1466,6 +1483,20 @@ module.exports = class Autobee extends ReadyResource {
     return this._processBatches([batch], false)
   }
 
+  // retire on the moved working bee, unless shutting down
+  async _replaceApplyState() {
+    const old = this._applyState
+    const closing = old.close()
+    this._applyCloses.add(closing)
+    const release = () => this._applyCloses.delete(closing)
+    closing.then(release, release)
+    if (this.closing) return
+
+    // let the close hook scheduled by close() start before reopening the same bee
+    await null
+    if (!this.closing) this._applyState = new ApplyState(this, this._workingBee)
+  }
+
   // false when a ready fast-forward took over before all of it was applied
   async _processBatches(batches, interruptible) {
     // a stack: reversed in place so it pops in order
@@ -1496,7 +1527,7 @@ module.exports = class Autobee extends ReadyResource {
         await this._host.addWriter(batch[0].key, { weight: this.bootstrapWeight })
       }
 
-      await this._applyBatch(batch, batch[0].optimistic)
+      if (!(await this._applyBatch(batch, batch[0].optimistic))) return false
 
       this.writers.resolved(batch[0].key, batch[batch.length - 1].length)
       this._needsUpdate = true
@@ -1506,6 +1537,8 @@ module.exports = class Autobee extends ReadyResource {
   }
 
   async _applyBatch(batch, optimistic) {
+    if (this._applyState.closing !== null) return false
+
     const local = batch[0].core === this.local
 
     const userBatch = []
@@ -1528,18 +1561,19 @@ module.exports = class Autobee extends ReadyResource {
     }
 
     if (this._hasApply && (await this.system.canApply(batch[0].key, optimistic))) {
+      const state = this._applyState
+      if (state.closing !== null) return false
+
       this.stats.applies++
-      this._host.applying = batch
-      const generation = this._workingView.generation
       try {
-        await this._workingView.apply(userBatch)
+        await state.apply(batch, userBatch)
       } catch (err) {
-        // ours only if the view it was reading was cancelled under it
-        if (this._workingView.generation === generation) throw err
+        // ours only if a landing retired the view it was reading
+        if (err === INTERRUPT || state.closing === null || this.closing !== null) throw err
         safetyCatch(err)
-      } finally {
-        this._host.applying = null
       }
+
+      if (state.closing !== null) return false
     }
 
     // an optimistic node is always consumed: record its length and, unless apply
@@ -1552,12 +1586,19 @@ module.exports = class Autobee extends ReadyResource {
     if (this.system.promotions.changed) this._prefetchApprovals().catch(safetyCatch)
 
     if (local) {
+      const localKey = this._workingBee.context.local.key
+      const view = this.system.view
+      const key = view && view.key ? view.key : localKey
+      const end = view ? view.length : 0
+      const start = b4a.equals(key, localKey) ? Math.min(this._localViewStart, end) : end
+      this._localViewRange = { key, start, length: end - start }
       this._localSystemLength = this.system.bee.context.local.length - this._localSystemStart
-      this._localViewLength = this._workingBee.context.local.length - this._localViewStart
       this._localFlushes = this.system.flushes
     }
 
     for (const { key } of changed) this.writers.changed(key)
+
+    return true
   }
 
   _hasUnappliedWriters() {
@@ -1693,6 +1734,12 @@ module.exports = class Autobee extends ReadyResource {
       // a bump that applied a batch flags the update itself
     }
 
+    // a retired pass settles by landing or recovery first, then flushes fresh
+    if (this._applyState.closing !== null || this.trusted.paused) {
+      if (this.closing === null) this.bumpSoon()
+      return false
+    }
+
     const flushed = await this.writers.flushLocal({
       flushes: this._localFlushes,
       system: {
@@ -1700,10 +1747,10 @@ module.exports = class Autobee extends ReadyResource {
         start: this._localSystemStart,
         length: this._localSystemLength
       },
-      view: {
+      view: this._localViewRange || {
         key: this._workingBee.context.local.key,
         start: this._localViewStart,
-        length: this._localViewLength
+        length: 0
       }
     })
 
@@ -1713,7 +1760,8 @@ module.exports = class Autobee extends ReadyResource {
     this._localSystemLength = 0
     this._localFlushes = this.system.flushes
     this._localViewStart = this._workingBee.context.local.length
-    this._localViewLength = 0
+    this._localViewRange = null
+    return true
   }
 
   // lands from the drain once the head is in hand, 'move-to' says when
@@ -1772,7 +1820,7 @@ module.exports = class Autobee extends ReadyResource {
 
     // a landing replaces the view: while paused only pinned keys grant trust,
     // settled positives are kept by keepCached to serve again after resume
-    this.trusted.pause({ keepCached: true })
+    if (!this.trusted.paused) this.trusted.pause({ keepCached: true })
 
     try {
       this.system.bee.move(head)
@@ -1781,8 +1829,9 @@ module.exports = class Autobee extends ReadyResource {
 
       this.bee.move(this.system.view)
       this._workingBee.move(this.system.view)
+      await this._replaceApplyState()
     } finally {
-      this.trusted.resume()
+      if (!this.closing) this.trusted.resume()
     }
 
     if (this.system.version < MAPPED_AUTOBEE_VERSION) this.remapped = false
