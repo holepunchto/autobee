@@ -1315,3 +1315,34 @@ async function appliedFrom(auto, writer) {
   }
   return lengths
 }
+
+test('a ready fast-forward cancels a stalled apply', async function (t) {
+  const auto1 = await create(t, {
+    mostRecentTrusted: () => ({ key: auto1.local.key, length: auto1.local.length })
+  })
+
+  for (let i = 0; i < 1000; i++) {
+    await auto1.append(encode({ value: 'a' + i }))
+  }
+
+  const stalled = Promise.withResolvers()
+  const cancelled = Promise.withResolvers()
+
+  const auto2 = await create(t, auto1.key, {
+    isTrusted: () => true,
+    // stands in for a view that fails the reads an apply is waiting on
+    close: () => cancelled.resolve(),
+    async apply() {
+      stalled.resolve()
+      await cancelled.promise
+      throw new Error('view cancelled')
+    }
+  })
+
+  t.teardown(replicate(auto1, auto2))
+
+  await stalled.promise
+  await new Promise((resolve) => auto2.once('move-to', resolve))
+
+  t.absent(auto2.closed, 'the cancelled apply did not take the db down')
+})
