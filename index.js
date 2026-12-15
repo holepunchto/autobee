@@ -87,11 +87,14 @@ module.exports = class Autobee extends ReadyResource {
     }
 
     const systemStore = this.store.session()
-    this.system = System.open(this, systemStore, {
+    this._systemBee = new Hyperbee(systemStore, {
       core: systemStore.get({ preload: this._getCorePreload('system') }),
       encrypted: this.encrypted,
-      getEncryptionProvider: this.getSystemEncryption
+      getEncryptionProvider: this.getSystemEncryption,
+      mappings: true
     })
+
+    this.system = new System(this, this._systemBee, { encrypted: this.encrypted })
 
     this.bee = bee.snapshot()
     this.view = ApplyView.open(this.bee, this)
@@ -446,6 +449,7 @@ module.exports = class Autobee extends ReadyResource {
 
     if (this.writers) await this.writers.close()
     await this.system.close()
+    await this._systemBee.close()
     await this._wakeup.close()
     if (this.bootstrap) await this.bootstrap.close()
 
