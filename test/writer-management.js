@@ -900,7 +900,7 @@ test('writer-management - a writer nobody serves is hinted again on open', async
   t.is(hints.length, 1, 'only the stalled writer is pending')
   t.alike(hints[0].key, withheld)
   t.is(hints[0].length, stalled.core.length, 'at the length we know of')
-  t.is(hints[0].timestamp, stalled.unapplied, 'stamped with when it fell behind')
+  t.is(hints[0].timestamp, stalled.unappliedSince, 'stamped with when it fell behind')
 
   stalled.linkedLength = stalled.core.length
   t.alike(mirror.writers.unappliedHeads(), hints, 'a link to it does not drop it')
@@ -921,7 +921,7 @@ test('writer-management - a writer nobody serves is hinted again on open', async
   t.pass('the stalled writer is tracked again with no peer to announce it')
   t.alike(await pending(reopened), hints, 'and stays pending, as old as it was')
 
-  reopened.writers.get(withheld).unapplied -= 3 * 24 * 60 * 60 * 1000
+  reopened.writers.get(withheld).unappliedSince -= 3 * 24 * 60 * 60 * 1000
   await reopened._storeBoot()
 
   t.alike(await pending(reopened), [], 'until it has been behind for too long')
