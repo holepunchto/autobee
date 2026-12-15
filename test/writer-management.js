@@ -12,7 +12,8 @@ const {
   encode,
   decode,
   encryptionKey,
-  waitFor
+  waitFor,
+  caughtUp
 } = require('./helpers')
 
 test('writer-management - add writer', async function (t) {
@@ -873,8 +874,11 @@ test('writer-management - a writer nobody serves is hinted again on open', async
     s4.destroy()
   })
 
-  await mirror.update()
+  // everything served is applied first, a writer mid-apply is pending too
+  for (const served of [admin, ...writers.slice(0, -1)]) await caughtUp(mirror, served)
+
   await waitFor(() => mirror.writers.get(withheld) !== null)
+  await waitFor(() => mirror.writers.unapplied.size === 1)
 
   const stalled = mirror.writers.get(withheld)
   t.ok(stalled.length < stalled.core.length, 'blocks it knows of but cannot fetch')
@@ -898,6 +902,12 @@ test('writer-management - a writer nobody serves is hinted again on open', async
   t.is(hints[0].length, stalled.core.length, 'at the length we know of')
   t.is(hints[0].timestamp, stalled.unapplied, 'stamped with when it fell behind')
 
+  stalled.linkedLength = stalled.core.length
+  t.alike(mirror.writers.unappliedHeads(), hints, 'a link to it does not drop it')
+
+  stalled.announce(stalled.core.length + 10)
+  t.alike(mirror.writers.unappliedHeads(), hints, 'and an announced length is not stored')
+
   s3.destroy()
   s4.destroy()
   await mirror.close()
@@ -906,6 +916,7 @@ test('writer-management - a writer nobody serves is hinted again on open', async
 
   await reopened.update()
   await waitFor(() => reopened.writers.get(withheld) !== null)
+  await waitFor(() => reopened.writers.unapplied.size === 1)
 
   t.pass('the stalled writer is tracked again with no peer to announce it')
   t.alike(await pending(reopened), hints, 'and stays pending, as old as it was')
