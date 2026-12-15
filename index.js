@@ -172,6 +172,7 @@ module.exports = class Autobee extends ReadyResource {
     this.wakeupCapability = null
     this._wakeup = new Wakeup(this, handlers)
     this.previousDrain = 0
+    this._storedHints = new Map()
     this._bootHeads = null
 
     this._catchupMigratedNodes = null
@@ -938,8 +939,16 @@ module.exports = class Autobee extends ReadyResource {
   }
 
   _onGroupUpdate({ key, length }) {
-    this._wakeup.hint({ key, length })
+    this._hintStored(key, length)
     this.bumpSoon()
+  }
+
+  // a length read from our own storage is proven, so unlike a peer's announce
+  // it can be kept as an unapplied head
+  _hintStored(key, length) {
+    const hex = b4a.toString(key, 'hex')
+    if (!(this._storedHints.get(hex) >= length)) this._storedHints.set(hex, length)
+    this._wakeup.hint({ key, length })
   }
 
   async _drainBootHints() {
@@ -962,13 +971,15 @@ module.exports = class Autobee extends ReadyResource {
     for (let i = 0; i < keys.length; i++) {
       const info = infos[i]
       const length = info && info.head ? info.head.length : 0
-      this._wakeup.hint({ key: keys[i], length })
+      this._hintStored(keys[i], length)
     }
   }
 
   // wakeup hints keep arriving asynchronously
   async _applyWakeupHints() {
     const hints = this._wakeup.flush()
+    const stored = this._storedHints
+    this._storedHints = new Map()
     if (!hints.size) return []
 
     this.previousDrain = Date.now()
@@ -979,6 +990,9 @@ module.exports = class Autobee extends ReadyResource {
       // needs to run so it can hint() the announced length - skipping it here
       // for active writers left gc with no hint to protect them
       await this.writers.wakeup(key, length)
+
+      const proven = stored.get(b4a.toString(key, 'hex'))
+      if (proven) this.writers.markUnapplied(key, proven)
     }
 
     return results

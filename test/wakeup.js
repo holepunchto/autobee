@@ -1,6 +1,15 @@
 const test = require('brittle')
 const Corestore = require('corestore')
-const { create, replicate, replicateAndSync, encode, same, decode, waitFor } = require('./helpers')
+const {
+  create,
+  replicate,
+  replicateAndSync,
+  encode,
+  same,
+  decode,
+  waitFor,
+  apply
+} = require('./helpers')
 const b4a = require('b4a')
 const ProtomuxWakeup = require('protomux-wakeup')
 
@@ -303,6 +312,76 @@ test('wakeup - previous drain does not skip an unknown optimistic writer', async
 
   const info = await reopened.system.get(auto4.local.key)
   t.ok(info && info.length === auto4.local.length, 'auto4 node applied after reopen')
+})
+
+test('wakeup - blocks stored while closed survive a crash before they apply', async function (t) {
+  const dir = await t.tmp()
+
+  const auto1 = await create(t)
+  const auto2 = await create(t, auto1.key)
+  const auto3 = await create(t, auto1.key, { storage: dir })
+
+  await auto1.append(encode({ addWriter: auto2.local.id, weight: 1 }))
+  await replicateAndSync(auto1, auto2, auto3)
+
+  const group = auto3.wakeupCapability.discoveryKey
+  await auto3.close()
+
+  // a push proof lands auto2's blocks on disk while auto3 is closed
+  await auto2.append(encode({ hello: 'while closed' }))
+  const store = new Corestore(dir, { manifestVersion: 2 })
+  const core = store.get({ key: auto2.local.key, group })
+  await core.ready()
+  const done = replicate(auto2.local, core)
+  await core.download({ start: 0, end: auto2.local.length }).done()
+  await done()
+  await store.close()
+
+  // the process dies as they apply, after the drain was stored and before the boot head
+  const crashing = await create(t, auto1.key, {
+    storage: dir,
+    apply(nodes, view, host) {
+      if (nodes.some((node) => b4a.equals(node.key, auto2.local.key))) host.interrupt('crash')
+      return apply(nodes, view, host)
+    }
+  })
+  await crashing.update()
+  t.is(crashing.interrupted, 'crash', 'died before applying')
+  await crashing.close()
+
+  const reopened = await create(t, auto1.key, { storage: dir })
+  await reopened.update()
+
+  const info = await reopened.system.get(auto2.local.key)
+  t.ok(info && info.length === auto2.local.length, 'auto2 node applied offline after reopen')
+
+  const drain = encoding.decodePreviousDrain(
+    await reopened.local.getUserData('autobee/previous-drain')
+  )
+  t.is(drain.heads.length, 0, 'no unapplied head left once applied')
+})
+
+test('wakeup - a peer announce is never stored as an unapplied head', async function (t) {
+  const auto = await create(t)
+  await auto.append(encode({ hello: 'world' }))
+
+  let stores = 0
+  const stored = []
+  const storeDrain = auto._storeDrain.bind(auto)
+  auto._storeDrain = function () {
+    stores++
+    stored.push(...this.writers.unappliedHeads())
+    return storeDrain()
+  }
+
+  // unproven lengths for cores that never open, a crash mid-round must not find them stored
+  const announced = []
+  for (let i = 0; i < 8; i++) announced.push({ key: b4a.alloc(32, i + 1), length: 100 })
+  auto.hintWakeup(announced)
+  await auto.update()
+
+  t.ok(stores > 0, 'the drain was stored')
+  t.is(stored.length, 0, 'no announced head in any stored drain')
 })
 
 test('wakeup - handle malicious wakeup', async function (t) {
