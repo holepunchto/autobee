@@ -448,7 +448,6 @@ module.exports = class Autobee extends ReadyResource {
     }
 
     if (this.writers) await this.writers.close()
-    await this.system.close()
     await this._systemBee.close()
     await this._wakeup.close()
     if (this.bootstrap) await this.bootstrap.close()
