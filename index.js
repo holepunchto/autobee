@@ -87,7 +87,7 @@ module.exports = class Autobee extends ReadyResource {
     }
 
     const systemStore = this.store.session()
-    this.system = new System(this, systemStore, {
+    this.system = System.open(this, systemStore, {
       core: systemStore.get({ preload: this._getCorePreload('system') }),
       encrypted: this.encrypted,
       getEncryptionProvider: this.getSystemEncryption
