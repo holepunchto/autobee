@@ -199,7 +199,24 @@ test('wakeup - previous drain', async function (t) {
   await local.ready()
 
   const buf = await local.getUserData('autobee/previous-drain')
-  t.is(encoding.decodePreviousDrain(buf), previousDrain)
+  t.is(encoding.decodePreviousDrain(buf).timestamp, previousDrain)
+})
+
+test('wakeup - the drain is not stored early once the round applied', async function (t) {
+  const auto = await create(t)
+  await auto.update()
+
+  let stores = 0
+  auto._applyWakeupHints = async () => [{ key: auto.local.key, length: 1 }]
+  auto._storeDrain = async () => stores++
+
+  auto._needsUpdate = true
+  await auto._flushWakeup()
+  t.is(stores, 0, 'held back until the boot head is stored')
+
+  auto._needsUpdate = false
+  await auto._flushWakeup()
+  t.is(stores, 1, 'stored straight away when nothing was applied')
 })
 
 test('wakeup - previous drain does not skip an unapplied writer', async function (t) {

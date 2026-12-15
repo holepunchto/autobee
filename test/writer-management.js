@@ -12,7 +12,8 @@ const {
   encode,
   decode,
   encryptionKey,
-  waitFor
+  waitFor,
+  caughtUp
 } = require('./helpers')
 
 test('writer-management - add writer', async function (t) {
@@ -818,7 +819,7 @@ test('writer-management - unadded local writer with oplog at genesis does not li
 
 const WRITERS = 3
 
-test('writer-management - a writer nobody serves pins the boot cursor', async function (t) {
+test('writer-management - a writer nobody serves is hinted again on open', async function (t) {
   const admin = await create(t)
   const writers = []
 
@@ -863,7 +864,8 @@ test('writer-management - a writer nobody serves pins the boot cursor', async fu
   s2.destroy()
   await Promise.all(cores.map((c) => c.close()))
 
-  const mirror = await create(t, admin.key)
+  const storage = await t.tmp()
+  const mirror = await create(t, admin.key, { storage })
   const s3 = store.replicate(true)
   const s4 = mirror.store.replicate(false)
   s3.pipe(s4).pipe(s3)
@@ -872,28 +874,55 @@ test('writer-management - a writer nobody serves pins the boot cursor', async fu
     s4.destroy()
   })
 
-  await mirror.update()
+  // everything served is applied first, a writer mid-apply is pending too
+  for (const served of [admin, ...writers.slice(0, -1)]) await caughtUp(mirror, served)
+
   await waitFor(() => mirror.writers.get(withheld) !== null)
+  await waitFor(() => mirror.writers.unapplied.size === 1)
 
   const stalled = mirror.writers.get(withheld)
   t.ok(stalled.length < stalled.core.length, 'blocks it knows of but cannot fetch')
 
-  const stored = () =>
-    mirror.local
+  const drain = (auto) =>
+    auto.local
       .getUserData('autobee/previous-drain')
       .then((buf) => encoding.decodePreviousDrain(buf))
 
-  const before = await stored()
+  const cursor = () => drain(mirror).then((d) => d.timestamp)
+  const pending = (auto) => drain(auto).then((d) => d.heads)
 
   mirror.previousDrain = Date.now()
   await mirror._storeBoot()
 
-  t.ok(mirror._hasUnappliedWriters(), 'the mirror never looks settled')
-  t.is(await stored(), before, 'so the boot cursor cannot advance')
+  t.is(await cursor(), mirror.previousDrain, 'the boot cursor advances past the stalled writer')
 
-  mirror.preserveHints = false
-  await mirror._storeBoot()
+  const hints = await pending(mirror)
+  t.is(hints.length, 1, 'only the stalled writer is pending')
+  t.alike(hints[0].key, withheld)
+  t.is(hints[0].length, stalled.core.length, 'at the length we know of')
+  t.is(hints[0].timestamp, stalled.unappliedSince, 'stamped with when it fell behind')
 
-  t.ok(mirror._hasUnappliedWriters(), 'the writer is still stalled')
-  t.is(await stored(), mirror.previousDrain, 'but the cursor advanced past it')
+  stalled.linkedLength = stalled.core.length
+  t.alike(mirror.writers.unappliedHeads(), hints, 'a link to it does not drop it')
+
+  stalled.announce(stalled.core.length + 10)
+  t.alike(mirror.writers.unappliedHeads(), hints, 'and an announced length is not stored')
+
+  s3.destroy()
+  s4.destroy()
+  await mirror.close()
+
+  const reopened = await create(t, admin.key, { storage })
+
+  await reopened.update()
+  await waitFor(() => reopened.writers.get(withheld) !== null)
+  await waitFor(() => reopened.writers.unapplied.size === 1)
+
+  t.pass('the stalled writer is tracked again with no peer to announce it')
+  t.alike(await pending(reopened), hints, 'and stays pending, as old as it was')
+
+  reopened.writers.get(withheld).unappliedSince -= 3 * 24 * 60 * 60 * 1000
+  await reopened._storeBoot()
+
+  t.alike(await pending(reopened), [], 'until it has been behind for too long')
 })
