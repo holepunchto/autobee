@@ -125,9 +125,9 @@ module.exports = class Autobee extends ReadyResource {
     this._bumpSignal = new Signal()
 
     this._workingBee = bee
-    this._applyState = null
     this._host = null
-    this._applyCloses = new Map()
+    this._applyState = null
+    this._applyStateClosing = null
 
     this._localSystemStart = 0
     this._localSystemLength = 0
@@ -457,15 +457,8 @@ module.exports = class Autobee extends ReadyResource {
     if (this.bootstrap) await this.bootstrap.close()
 
     try {
+      await this._closeApplyState()
       await Promise.all([this._workingBee.close(), this.bee.close()])
-      this._closeApplyState()
-
-      // retired working bees own their own requests until their hooks settle
-      const retired = [...this._applyCloses.keys()].filter(
-        (bee) => bee !== this._workingBee && bee !== this.bee
-      )
-      await Promise.all(retired.map((bee) => bee.close()))
-      await Promise.all([...this._applyCloses.values()])
       await this._beeStore.close()
     } catch (err) {
       safetyCatch(err)
@@ -895,11 +888,15 @@ module.exports = class Autobee extends ReadyResource {
     }
 
     while (!this._interrupting) {
+      await this._settleApplyState()
+
       const changes = this._hasUpdate ? new UpdateChanges(this) : null
       if (changes) changes.track()
 
       // Anything expecting work to be done during bumpSoon should do it here
       while (!this._interrupting && this.bumping > 0) {
+        await this._settleApplyState()
+
         // Ensure we catch updates during the drain (i.e. setLocal will bump)
         if (this._updateLocalCore !== null) {
           await this._rotateLocalWriter(this._updateLocalCore)
@@ -915,39 +912,19 @@ module.exports = class Autobee extends ReadyResource {
           while (!this._interrupting) {
             await this._flushWakeup()
             if (this.closing || this._interrupting) break
+            if (this._applyStateClosing !== null) break
 
             const ff = this._nextFastForward()
-            const landing = ff !== null ? this._prepareFastForward(ff) : null
-            const restore = landing !== null || (this._applyState === null && this._host !== null)
 
-            if (landing !== null) {
-              this._closeApplyState()
-              this.system.bee.move(landing.to)
-            }
-
-            if (restore) {
-              await this.system.reset()
-              if (this.closing || this._interrupting) break
-
-              if (landing !== null) {
-                if (this.system.migration) await this._runMigration()
-                if (this.closing || this._interrupting) break
-                this.bee.move(this.system.view)
-                if (this.closing || this._interrupting) break
-              }
-
-              this._workingBee = this.bee.checkout({ ...this.system.view, writable: true })
-            }
-
-            if (this._applyState === null) this._openApplyState()
-            if (this.closing || this._interrupting) break
-
-            if (landing !== null) {
-              await this._applyFastForward(landing)
+            if (ff !== null) {
+              await this._applyFastForward(ff)
               if (changes) changes.track()
               this._needsUpdate = false
               break // revaluate conditions...
             }
+
+            if (this._applyState === null) this._openApplyState()
+            if (this.closing || this._interrupting) break
 
             if (await this._bumpPendingWriters()) continue
 
@@ -1505,17 +1482,20 @@ module.exports = class Autobee extends ReadyResource {
 
   _closeApplyState() {
     const state = this._applyState
-    const bee = this._workingBee
     this._applyState = null
 
-    if (state === null) return
-
-    const pending = state.close().catch(safetyCatch)
-    this._applyCloses.set(bee, pending)
-    const release = () => {
-      if (this._applyCloses.get(bee) === pending) this._applyCloses.delete(bee)
+    if (state !== null) {
+      this._applyStateClosing = state.close().catch(safetyCatch)
     }
-    pending.then(release, release)
+
+    return this._applyStateClosing
+  }
+
+  // no state is open while this settles, so no close can start in the gap
+  async _settleApplyState() {
+    if (this._applyStateClosing === null) return
+    await this._applyStateClosing
+    this._applyStateClosing = null
   }
 
   // false when a ready fast-forward took over before all of it was applied
@@ -1799,7 +1779,7 @@ module.exports = class Autobee extends ReadyResource {
     await this._handlers.migrate(migration.views, migration.head)
   }
 
-  _prepareFastForward(ff) {
+  async _applyFastForward(ff) {
     const changes = this._hasUpdate ? new UpdateChanges(this) : null
     if (changes) changes.track()
 
@@ -1822,17 +1802,15 @@ module.exports = class Autobee extends ReadyResource {
       }
     }
 
-    return {
-      ff,
-      changes,
-      reached,
-      from: this.system.bee.head(),
-      to: head
-    }
-  }
+    const from = this.system.bee.head()
+    const to = head
 
-  async _applyFastForward(landing) {
-    const { ff, changes, reached, from, to } = landing
+    this.system.bee.move(head)
+    await this.system.reset()
+    if (this.system.migration) await this._runMigration()
+
+    this.bee.move(this.system.view)
+    this._workingBee.move(this.system.view)
 
     if (this.system.version < MAPPED_AUTOBEE_VERSION) this.remapped = false
     this._remapFailed = false
