@@ -365,3 +365,13 @@ test('cores - our views are there straight after a reopen', async function (t) {
 
   t.alike(after.views, before.views, 'same views without waiting for anything')
 })
+
+test('basic - an append the reader can never admit is refused', async function (t) {
+  const drift = 3 * 3600 * 1000
+  const auto = await create(t, { now: () => Date.now() + drift })
+
+  await t.exception(auto.append(encode({ value: 'ahead' })), /refused/i)
+
+  t.is(auto.local.length, 0, 'the refused run was not persisted')
+  t.is(auto.writers.localWriter.queue.length, 0, 'and is not left blocking the queue')
+})
