@@ -535,6 +535,33 @@ test('remap fixtures - the remapper fetches the v2 view from a peer', { skip }, 
   t.alike(mappings, { views: [{ from: key, to: expected.key }], systems: [] }, 'the same copy')
 })
 
+test('remap fixtures - a core already mapped is not mapped again', { skip }, async function (t) {
+  const key = b4a.from(VIEW.meta.view.key, 'hex')
+
+  // a peer that already remapped: it serves the copy, which we have never seen
+  const source = openStore(t, await copyFixture(t))
+  const copy = await migrateCore(source, MOCK_REMAPPER, key, viewEncryption())
+  const copyKey = copy.key
+  await copy.close()
+
+  const store = openStore(t, await t.tmp())
+  t.is(await store.storage.hasCore(Hypercore.discoveryKey(copyKey)), false, 'never saw the copy')
+
+  const s1 = source.replicate(true)
+  const s2 = store.replicate(false)
+  s1.pipe(s2).pipe(s1)
+  recoveryPeers(s1)
+  t.teardown(() => {
+    s1.destroy()
+    s2.destroy()
+  })
+
+  const auto = remapperFor(store, [copyKey])
+  const mappings = await new Remapper(auto).run()
+
+  t.alike(mappings, { views: [], systems: [] }, 'a copy of a copy is never made')
+})
+
 test(
   'remap fixtures - the remapper without a peer waits until destroyed',
   { skip },
