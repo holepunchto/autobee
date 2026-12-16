@@ -67,7 +67,9 @@ module.exports = class Autobee extends ReadyResource {
       },
       getEncryptionProvider: this.getViewEncryption,
       mappings: true,
-      view: true
+      view: true,
+      // only the apply state writes the view, through a session of its own
+      writable: false
     })
 
     this._beeStore = beeStore
@@ -612,7 +614,7 @@ module.exports = class Autobee extends ReadyResource {
 
     const view = this.system.view
 
-    this._workingBee.move(view)
+    this._moveView(view)
     this.bee.move(view)
 
     await this.writers.updateLocalState()
@@ -765,14 +767,14 @@ module.exports = class Autobee extends ReadyResource {
       }
 
       if (mappings.views.length > 0) {
-        await this._workingBee.write({ mappings: mappings.views }).flush()
+        await this._writeMappings(mappings.views)
         if (remapper.destroyed) return
 
         // the table may have been known before the write (a run interrupted
         // before its claim), in which case the root is still the original:
         // moving onto the head resolves it through the table
         const head = this._workingBee.head()
-        this._workingBee.move(head)
+        this._moveView(head)
         this.bee.move(head)
       }
 
@@ -1474,8 +1476,28 @@ module.exports = class Autobee extends ReadyResource {
     return this._processBatches([batch], false)
   }
 
+  // apply reads and writes through the state's own session, so it moves with us
+  _moveView(head) {
+    this._workingBee.move(head)
+    if (this._applyState !== null) this._applyState.bee.move(head)
+  }
+
+  // the state's session when one is open, a short-lived one otherwise: either
+  // way the drain's bee follows the write before a caller can return past it
+  async _writeMappings(views) {
+    const state = this._applyState
+    const bee = state !== null ? state.bee : this._workingBee.session({ writable: true })
+
+    try {
+      await bee.write({ mappings: views }).flush()
+      this._workingBee.update(bee.root)
+    } finally {
+      if (state === null) await bee.close()
+    }
+  }
+
   _openApplyState() {
-    const state = new ApplyState(this, this._workingBee)
+    const state = new ApplyState(this, this._workingBee.session({ writable: true }))
     this._applyState = state
     this._host = state.host
   }
@@ -1510,7 +1532,7 @@ module.exports = class Autobee extends ReadyResource {
       const t = await this.prepareBatch(batch)
 
       if (t.view) {
-        this._workingBee.move(t.view)
+        this._moveView(t.view)
         this._needsUpdate = true
 
         // what is still to come is sorted into what we undid, so the tip is undone once
@@ -1574,6 +1596,9 @@ module.exports = class Autobee extends ReadyResource {
       }
 
       if (applyState !== this._applyState) return false
+
+      // apply writes land on the state's session, not the bee the drain flushes
+      this._workingBee.update(applyState.bee.root)
     }
 
     // an optimistic node is always consumed: record its length and, unless apply
@@ -1810,7 +1835,7 @@ module.exports = class Autobee extends ReadyResource {
     if (this.system.migration) await this._runMigration()
 
     this.bee.move(this.system.view)
-    this._workingBee.move(this.system.view)
+    this._moveView(this.system.view)
 
     if (this.system.version < MAPPED_AUTOBEE_VERSION) this.remapped = false
     this._remapFailed = false
