@@ -1315,3 +1315,34 @@ async function appliedFrom(auto, writer) {
   }
   return lengths
 }
+
+test('a head refused before its writer was known is landed on once its grant applies', async function (t) {
+  const admin = await create(t)
+  const top = await create(t, admin.key)
+
+  for (let i = 0; i < 5; i++) await admin.append(encode({ msg: 'before ' + i }))
+  await admin.append(encode({ addWriter: top.local.id, weight: admin.bootstrapWeight }))
+  await replicateAndSync(admin, top)
+
+  for (let i = 0; i < 80; i++) await top.append(encode({ msg: 'top ' + i }))
+  await top.update()
+
+  // trust is read from what we applied, at genesis nobody is known
+  let mirror = null
+  mirror = await create(t, admin.key, {
+    isTrusted: async (key) => {
+      if (mirror === null) return false
+      const info = await mirror.system.get(key)
+      return !!info && info.maxWeight >= mirror.bootstrapWeight
+    }
+  })
+
+  const done = replicate(top, mirror)
+  await sync(top, mirror)
+
+  t.is(mirror.stats.fastForwards, 1, 'it fast-forwarded')
+  t.ok(mirror.stats.applies < 80, 'instead of applying its way there')
+  t.ok(await same(top, mirror), 'and converged')
+
+  await done()
+})

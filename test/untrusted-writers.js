@@ -482,7 +482,7 @@ test('untrusted-writers - a trusted writer past the cap applies nothing until th
   t.is(await length(mirror, admin.local.key), 0, 'none of its nodes were applied')
 
   mirror.writers.maxUntrustedWriters = 8
-  mirror.writers.changed(admin.local.key)
+  mirror.writers.changed(admin.local.key, false)
 
   await sync(admin, mirror)
   t.ok(await same(admin, mirror), 'with room it applies and the mirror converges')
@@ -562,4 +562,121 @@ test('untrusted-writers - the fast-forward-only count tracks the flag', async fu
   await auto.writers.get(b).close()
   t.is(auto.writers.fastForwardOnlyWriters, flagged(), 'and after a close')
   t.is(auto.writers.fastForwardOnlyWriters, 0, 'nothing is left counted')
+})
+
+test('untrusted-writers - a writer added at the top weight past the cap is checked for a fast-forward', async function (t) {
+  const admin = await create(t)
+  const top = await create(t, admin.key)
+  const low = await create(t, admin.key)
+
+  await admin.append(encode({ addWriter: low.local.id, weight: admin.bootstrapWeight - 1 }))
+  await admin.append(encode({ addWriter: top.local.id, weight: admin.bootstrapWeight }))
+  await replicateAndSync(admin, top, low)
+
+  await low.append(encode({ msg: 'from low' }))
+  await top.append(encode({ msg: 'from top' }))
+  await replicateAndSync(admin, top, low)
+
+  // the admin is the only head, so nobody announces the other two
+  await admin.append(encode({ msg: 'links them' }))
+
+  const mirror = await create(t, admin.key, {
+    isTrusted: (key) => b4a.equals(key, top.local.key)
+  })
+
+  // only our own writer and the admin fit
+  mirror.writers.maxUntrustedWriters = 2
+
+  const done = replicate(admin, mirror)
+
+  await t.execution(
+    waitFor(() => {
+      const w = mirror.writers.get(top.local.key)
+      return w !== null && w.fastForward !== null
+    }),
+    'the trusted top weight writer became a fast-forward candidate'
+  )
+
+  t.ok(mirror.writers.get(top.local.key).fastForwardOnly, 'it applies nothing')
+  t.absent(mirror.writers.get(low.local.key), 'a lower weight is not tracked')
+
+  await done()
+})
+
+test('untrusted-writers - a top weight writer past the cap with no head yet is kept', async function (t) {
+  const admin = await create(t)
+  const top = await create(t, admin.key)
+
+  const mirror = await create(t, admin.key, {
+    isTrusted: (key) => b4a.equals(key, top.local.key)
+  })
+
+  await admin.append(encode({ init: true }))
+  await replicateAndSync(admin, mirror)
+
+  mirror.writers.maxUntrustedWriters = 2
+
+  await admin.append(encode({ addWriter: top.local.id, weight: admin.bootstrapWeight }))
+  await replicateAndSync(admin, mirror)
+
+  await t.execution(
+    waitFor(() => {
+      const w = mirror.writers.get(top.local.key)
+      return w !== null && w.core !== null
+    }),
+    'the trusted writer opened its core'
+  )
+
+  for (let i = 0; i < 3; i++) {
+    await mirror.update()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+
+  const writer = mirror.writers.get(top.local.key)
+
+  t.ok(writer, 'it is not closed as idle while its head is unknown')
+  t.ok(writer.fastForwardOnly, 'and still applies nothing')
+})
+
+test('untrusted-writers - a trust check from before a top weight grant is run again', async function (t) {
+  const admin = await create(t)
+  const top = await create(t, admin.key)
+
+  let asked = 0
+  let release = null
+
+  // the first answer is from before the grant, and comes in after it
+  const mirror = await create(t, admin.key, {
+    isTrusted: (key) => {
+      if (!b4a.equals(key, top.local.key)) return false
+      if (asked++ > 0) return true
+      return new Promise((resolve) => {
+        release = () => resolve(false)
+      })
+    }
+  })
+
+  await admin.append(encode({ init: true }))
+  await replicateAndSync(admin, mirror)
+
+  mirror.writers.maxUntrustedWriters = 2
+  mirror.writers.wakeup(top.local.key, 1)
+
+  await t.execution(
+    waitFor(() => release !== null),
+    'the check is running'
+  )
+
+  await admin.append(encode({ addWriter: top.local.id, weight: admin.bootstrapWeight }))
+  await replicateAndSync(admin, mirror)
+
+  release()
+
+  await t.execution(
+    waitFor(() => {
+      const w = mirror.writers.get(top.local.key)
+      return w !== null && w.core !== null
+    }),
+    'the grant got its own check'
+  )
 })
