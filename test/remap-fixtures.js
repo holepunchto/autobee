@@ -895,18 +895,11 @@ function holdMappingsWrite() {
   const parked = new Promise((resolve) => (reached = resolve))
 
   const patch = (auto) => {
-    const write = auto._workingBee.write.bind(auto._workingBee)
-    auto._workingBee.write = (opts) => {
-      const w = write(opts)
-      if (opts && opts.mappings) {
-        const flush = w.flush.bind(w)
-        w.flush = async () => {
-          reached()
-          await held
-          return flush()
-        }
-      }
-      return w
+    const write = auto._writeMappings.bind(auto)
+    auto._writeMappings = async (views) => {
+      reached()
+      await held
+      return write(views)
     }
   }
 
