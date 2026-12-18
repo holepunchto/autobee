@@ -1536,7 +1536,10 @@ module.exports = class Autobee extends ReadyResource {
       this._localFlushes = this.system.flushes
     }
 
-    for (const { key } of changed) this.writers.changed(key)
+    // a writer added at the top weight is likely trusted, so its head is a fast-forward candidate
+    for (const { key, added, maxWeight } of changed) {
+      this.writers.changed(key, added && maxWeight >= this.bootstrapWeight)
+    }
   }
 
   _hasUnappliedWriters() {
