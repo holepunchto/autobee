@@ -602,3 +602,38 @@ test('untrusted-writers - a writer added at the top weight past the cap is check
 
   await done()
 })
+
+test('untrusted-writers - a top weight writer past the cap with no head yet is kept', async function (t) {
+  const admin = await create(t)
+  const top = await create(t, admin.key)
+
+  const mirror = await create(t, admin.key, {
+    isTrusted: (key) => b4a.equals(key, top.local.key)
+  })
+
+  await admin.append(encode({ init: true }))
+  await replicateAndSync(admin, mirror)
+
+  mirror.writers.maxUntrustedWriters = 2
+
+  await admin.append(encode({ addWriter: top.local.id, weight: admin.bootstrapWeight }))
+  await replicateAndSync(admin, mirror)
+
+  await t.execution(
+    waitFor(() => {
+      const w = mirror.writers.get(top.local.key)
+      return w !== null && w.core !== null
+    }),
+    'the trusted writer opened its core'
+  )
+
+  for (let i = 0; i < 3; i++) {
+    await mirror.update()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+
+  const writer = mirror.writers.get(top.local.key)
+
+  t.ok(writer, 'it is not closed as idle while its head is unknown')
+  t.ok(writer.fastForwardOnly, 'and still applies nothing')
+})
