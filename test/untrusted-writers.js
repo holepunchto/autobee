@@ -637,3 +637,46 @@ test('untrusted-writers - a top weight writer past the cap with no head yet is k
   t.ok(writer, 'it is not closed as idle while its head is unknown')
   t.ok(writer.fastForwardOnly, 'and still applies nothing')
 })
+
+test('untrusted-writers - a trust check from before a top weight grant is run again', async function (t) {
+  const admin = await create(t)
+  const top = await create(t, admin.key)
+
+  let asked = 0
+  let release = null
+
+  // the first answer is from before the grant, and comes in after it
+  const mirror = await create(t, admin.key, {
+    isTrusted: (key) => {
+      if (!b4a.equals(key, top.local.key)) return false
+      if (asked++ > 0) return true
+      return new Promise((resolve) => {
+        release = () => resolve(false)
+      })
+    }
+  })
+
+  await admin.append(encode({ init: true }))
+  await replicateAndSync(admin, mirror)
+
+  mirror.writers.maxUntrustedWriters = 2
+  mirror.writers.wakeup(top.local.key, 1)
+
+  await t.execution(
+    waitFor(() => release !== null),
+    'the check is running'
+  )
+
+  await admin.append(encode({ addWriter: top.local.id, weight: admin.bootstrapWeight }))
+  await replicateAndSync(admin, mirror)
+
+  release()
+
+  await t.execution(
+    waitFor(() => {
+      const w = mirror.writers.get(top.local.key)
+      return w !== null && w.core !== null
+    }),
+    'the grant got its own check'
+  )
+})
