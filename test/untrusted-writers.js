@@ -296,7 +296,7 @@ test('untrusted-writers - a mirror at the cap tries every listed trusted peer', 
   mirror.writers.wakeup(randomWriters(1)[0], 1)
   await moved
 
-  t.is(listed, 1, 'the peers were listed once')
+  t.is(listed, 2, 'the peers were listed again once it landed')
   t.is(mirror.writers.discovered.length, 3, 'every listed peer is a candidate')
   t.ok(mirror.writers.get(admin.local.key).fastForwardOnly, 'the admin applied nothing')
 
@@ -307,6 +307,80 @@ test('untrusted-writers - a mirror at the cap tries every listed trusted peer', 
   await mirror.writers.refresh()
 
   t.is(mirror.writers.discovered.length, 0, 'the candidates are released below the cap')
+})
+
+test('untrusted-writers - a listed peer keeps its writer open', async function (t) {
+  const admin = await create(t)
+  for (let i = 0; i < 40; i++) await admin.append(encode({ value: 'a' + i }))
+
+  const mirror = await create(t, admin.key, {
+    isTrusted: () => false,
+    trustedPeers: () => [admin.local.key]
+  })
+
+  await mirror.update()
+  await mirror.writers.get(admin.local.key).close()
+  mirror.writers.maxUntrustedWriters = 1
+
+  replicate(admin, mirror)
+
+  const landed = new Promise((resolve) => mirror.once('move-to', resolve))
+
+  mirror.writers.wakeup(randomWriters(1)[0], 1)
+  await landed
+  await mirror.update()
+
+  const writer = mirror.writers.get(admin.local.key)
+
+  // caught up and not a head, which is when a writer is closed as idle
+  writer._isSystemHead = () => false
+  await mirror.writers.refresh()
+
+  t.is(mirror.writers.get(admin.local.key), writer, 'the listed writer was kept')
+  t.ok(writer.core !== null, 'with its core open')
+
+  // nothing announces the admin from here on, only its core tells
+  mirror.writers.wakeup = () => {}
+
+  const flushes = mirror.system.flushes
+  const again = new Promise((resolve) => mirror.once('move-to', resolve))
+
+  for (let i = 0; i < 40; i++) await admin.append(encode({ value: 'b' + i }))
+  await again
+
+  t.ok(mirror.system.flushes > flushes, 'the mirror landed on a newer head')
+
+  mirror.writers.maxUntrustedWriters = 8
+  await mirror.writers.refresh()
+
+  t.absent(writer.isRetained, 'the writer is let go below the cap')
+})
+
+test('untrusted-writers - an empty peer listing is asked again after leaving the cap', async function (t) {
+  let listed = 0
+
+  const auto = await create(t, {
+    isTrusted: () => false,
+    trustedPeers: () => {
+      listed++
+      return []
+    }
+  })
+
+  await auto.append(encode({ value: 'a' }))
+  auto.writers.maxUntrustedWriters = 0
+
+  auto.writers.wakeup(randomWriters(1)[0], 1)
+  await waitFor(() => auto.writers.hasDiscovered)
+
+  auto.writers.maxUntrustedWriters = 8
+  await auto.writers.refresh()
+  t.absent(auto.writers.hasDiscovered, 'the empty listing was dropped below the cap')
+
+  auto.writers.maxUntrustedWriters = 0
+  auto.writers.wakeup(randomWriters(1)[0], 1)
+  await waitFor(() => auto.writers.hasDiscovered)
+  t.is(listed, 2, 'the hook was asked again')
 })
 
 test('untrusted-writers - a rejected peer listing is asked again', async function (t) {
