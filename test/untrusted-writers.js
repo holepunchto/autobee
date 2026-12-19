@@ -270,6 +270,68 @@ test('untrusted-writers - a mirror at the cap fast-forwards to a trusted writer'
   t.ok(await same(admin, mirror), 'the mirror converged on the admin')
 })
 
+test('untrusted-writers - a mirror at the cap tries every listed trusted peer', async function (t) {
+  const admin = await create(t)
+  for (let i = 0; i < 40; i++) await admin.append(encode({ value: 'a' + i }))
+
+  const offline = randomWriters(2)
+  let listed = 0
+
+  const mirror = await create(t, admin.key, {
+    isTrusted: () => false,
+    trustedPeers: () => {
+      listed++
+      return [offline[0], admin.local.key, offline[1]]
+    }
+  })
+
+  await mirror.update()
+  await mirror.writers.get(admin.local.key).close()
+  mirror.writers.maxUntrustedWriters = 1
+
+  replicate(admin, mirror)
+
+  const moved = new Promise((resolve) => mirror.once('move-to', resolve))
+
+  mirror.writers.wakeup(randomWriters(1)[0], 1)
+  await moved
+
+  t.is(listed, 1, 'the peers were listed once')
+  t.is(mirror.writers.discovered.length, 3, 'every listed peer is a candidate')
+  t.ok(mirror.writers.get(admin.local.key).fastForwardOnly, 'the admin applied nothing')
+
+  await sync(admin, mirror)
+  t.ok(await same(admin, mirror), 'the mirror converged on the admin')
+
+  mirror.writers.maxUntrustedWriters = 8
+  await mirror.writers.refresh()
+
+  t.is(mirror.writers.discovered.length, 0, 'the candidates are released below the cap')
+})
+
+test('untrusted-writers - a rejected peer listing is asked again', async function (t) {
+  let listed = 0
+
+  const auto = await create(t, {
+    isTrusted: () => false,
+    trustedPeers: () => {
+      if (listed++ === 0) throw new Error('not yet')
+      return []
+    }
+  })
+
+  await auto.append(encode({ value: 'a' }))
+  auto.writers.maxUntrustedWriters = 0
+
+  auto.writers.wakeup(randomWriters(1)[0], 1)
+  await waitFor(() => listed === 1 && !auto.writers.discovering)
+  t.absent(auto.writers.hasDiscovered, 'the rejection settled nothing')
+
+  auto.writers.wakeup(randomWriters(1)[0], 1)
+  await waitFor(() => auto.writers.hasDiscovered)
+  t.is(listed, 2, 'the hook was asked again')
+})
+
 test('untrusted-writers - a writer past the cap opens no core before it is trusted', async function (t) {
   const candidate = crypto.keyPair().publicKey
 
