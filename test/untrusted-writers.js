@@ -356,6 +356,35 @@ test('untrusted-writers - a listed peer keeps its writer open', async function (
   t.absent(writer.isRetained, 'the writer is let go below the cap')
 })
 
+test('untrusted-writers - listed peers take no ordinary writer slots', async function (t) {
+  const listed = randomWriters(3)
+
+  const auto = await create(t, {
+    isTrusted: () => false,
+    trustedPeers: () => listed
+  })
+
+  await auto.append(encode({ value: 'a' }))
+  auto.writers.maxUntrustedWriters = 4
+
+  auto.writers.wakeup(randomWriters(1)[0], 1)
+  await waitFor(() => auto.writers.hasDiscovered)
+
+  t.is(auto.writers.fastForwardOnlyWriters, 3, 'the listed peers count as fast-forward only')
+  t.is(
+    auto.writers.size - auto.writers.fastForwardOnlyWriters,
+    2,
+    'the ordinary writers are as before'
+  )
+
+  for (const key of listed) {
+    const w = auto.writers.get(key)
+    t.ok(w.fastForwardOnly && w.isRetained, 'a listed peer is retained fast-forward only')
+  }
+
+  t.ok(auto.writers.track(randomWriters(1)[0]), 'there is still room for an ordinary writer')
+})
+
 test('untrusted-writers - an empty peer listing is asked again after leaving the cap', async function (t) {
   let listed = 0
 
