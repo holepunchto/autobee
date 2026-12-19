@@ -385,6 +385,32 @@ test('untrusted-writers - listed peers take no ordinary writer slots', async fun
   t.ok(auto.writers.track(randomWriters(1)[0]), 'there is still room for an ordinary writer')
 })
 
+test('untrusted-writers - a listing a move overtook is asked again', async function (t) {
+  const answers = []
+
+  const auto = await create(t, {
+    isTrusted: () => false,
+    trustedPeers: () => new Promise((resolve) => answers.push(resolve))
+  })
+
+  await auto.append(encode({ value: 'a' }))
+  auto.writers.maxUntrustedWriters = 0
+
+  auto.writers.wakeup(randomWriters(1)[0], 1)
+  await waitFor(() => answers.length === 1)
+
+  await auto.writers.moved()
+  t.is(answers.length, 1, 'the listing in flight is not joined by another')
+
+  answers[0]([])
+  await waitFor(() => answers.length === 2)
+  t.absent(auto.writers.hasDiscovered, 'the overtaken listing settled nothing')
+
+  answers[1]([])
+  await waitFor(() => auto.writers.hasDiscovered)
+  t.is(answers.length, 2, 'the peers were listed once more')
+})
+
 test('untrusted-writers - an empty peer listing is asked again after leaving the cap', async function (t) {
   let listed = 0
 
