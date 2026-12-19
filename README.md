@@ -275,9 +275,9 @@ During discovery `target` is a view opened for the candidate. Reads through it w
 
 Return the keys of every writer you trust, judged against the `reference` view. Optional.
 
-An untrusted peer only tracks so many writers at once, and past that cap a fast-forward is its only way forward. When a wakeup is refused at the cap the hook is called, and the newest head of every writer it returns is tried as a fast-forward candidate alongside the ones found through wakeups, so the peer does not have to wait for a trusted writer to announce itself.
+An untrusted peer only tracks so many writers at once, and past that cap a fast-forward is its only way forward. Once a wakeup finds the peer tracking half that many the hook is called, and the newest head of every writer it returns is tried as a fast-forward candidate alongside the ones found through wakeups, so the peer does not have to wait for a trusted writer to announce itself.
 
-The keys it returns are trusted as if `isTrusted` had accepted them. It is called again after a fast-forward lands if the peer is still at the cap, and a hook that rejects is asked again on the next refused wakeup.
+The keys it returns are trusted as if `isTrusted` had accepted them. It is called again after a fast-forward lands if the peer is still past half the cap, and a hook that rejects is asked again on the next wakeup.
 
 #### `warmup(view)`
 
