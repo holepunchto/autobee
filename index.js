@@ -22,6 +22,7 @@ const encoding = require('./lib/encoding.js')
 const { AutobeeEncryption, WriterEncryption, ViewEncryption } = require('./lib/encryption.js')
 const System = require('./lib/system.js')
 const ApplyCalls = require('./lib/apply-calls.js')
+const { LocalMailbox } = require('./lib/mailbox.js')
 const topo = require('./lib/topo.js')
 const { ActiveWriters } = require('./lib/writers.js')
 const TrustedPeers = require('./lib/trusted.js')
@@ -102,6 +103,7 @@ module.exports = class Autobee extends ReadyResource {
     this.local = null
     this.encryptionKey = null
     this.keyPair = null
+    this._mailbox = new LocalMailbox(this)
     this.writers = null
     this.bumping = 0
     this.remapped = false
@@ -202,6 +204,14 @@ module.exports = class Autobee extends ReadyResource {
     return this._remapper !== null && this._remapper.committing
   }
 
+  get mailbox() {
+    return this._mailbox.value
+  }
+
+  get mailboxKeyPair() {
+    return this._mailbox.keyPair
+  }
+
   get writable() {
     return this.writers ? this.writers.writable : false
   }
@@ -283,6 +293,7 @@ module.exports = class Autobee extends ReadyResource {
       }
 
       this.local.setEncryption(this._getEncryptionProvider())
+      await this._mailbox.refresh()
       this.writers = new ActiveWriters(this)
     } catch (err) {
       // unblock the guard awaiters (bee preloads, bumps, wakeups, flushes)
@@ -524,6 +535,10 @@ module.exports = class Autobee extends ReadyResource {
 
     if (this._handlers.keyPair) {
       this.keyPair = await this._handlers.keyPair
+    }
+
+    if (this._handlers.mailbox || this._handlers.mailbox === false) {
+      this._mailbox.set(await this._handlers.mailbox)
     }
 
     if (this.bootFrom) {
@@ -1127,6 +1142,7 @@ module.exports = class Autobee extends ReadyResource {
 
     this._updateLocalCore = null
     this._ackFlushes = -1
+    await this._mailbox.refresh()
 
     this.local.setUserData('referrer', this.key)
     if (this.encryptionKey) {
@@ -1503,7 +1519,7 @@ module.exports = class Autobee extends ReadyResource {
     for (const node of batch) {
       this.system.addNode(node)
 
-      if (node.mailbox) this.system.setMailbox(node.key, node.mailbox)
+      if (node.mailbox) this.system.putMailbox(node.key, node.mailbox)
 
       if (node.approvals) {
         for (const a of node.approvals) {
@@ -1599,7 +1615,11 @@ module.exports = class Autobee extends ReadyResource {
   // TODO: a mode that force appends now, a sparse offline peer waits on reads
   async append(values, { optimistic = false, mailbox = null } = {}) {
     if (this.closing) throw new Error('Autobee closed')
-    if (mailbox && !encoding.isMailbox(mailbox)) throw new Error('Invalid mailbox')
+
+    if (mailbox) {
+      mailbox = encoding.toMailbox(mailbox)
+      if (mailbox === null) throw new Error('Invalid mailbox')
+    }
 
     this.stats.appends++
 
@@ -1612,6 +1632,8 @@ module.exports = class Autobee extends ReadyResource {
     }
 
     await this.local.ready()
+
+    mailbox = await this._mailbox.next(mailbox)
 
     const links = this.system.getLinks(this.local.key)
     const hash = this.system.hash
