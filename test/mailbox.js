@@ -19,18 +19,24 @@ function toJSON(m) {
   return { algorithm: m.algorithm, publicKey: b4a.toString(m.publicKey, 'hex') }
 }
 
+function toMailbox(m) {
+  return m ? { algorithm: m.algorithm, publicKey: b4a.from(m.publicKey, 'hex') } : null
+}
+
 async function apply(nodes, view, host) {
   for (const node of nodes) {
     const data = decode(node.value)
 
     if (data.addWriter) {
-      const m = data.mailbox
-      await host.addWriter(data.addWriter, {
-        mailbox: m ? { algorithm: m.algorithm, publicKey: b4a.from(m.publicKey, 'hex') } : null
-      })
+      await host.addWriter(data.addWriter, { mailbox: toMailbox(data.mailbox) })
     }
 
     if (data.removeWriter) await host.removeWriter(data.removeWriter)
+
+    if (data.readd) {
+      await host.removeWriter(data.readd)
+      await host.addWriter(data.readd, { mailbox: toMailbox(data.mailbox) })
+    }
   }
 }
 
@@ -291,4 +297,29 @@ test('mailbox - empty append does not consume the publication', async function (
 
   await a.append(encode({ hello: true }))
   t.alike(await a.system.getMailbox(a.local.key), mailbox(1))
+})
+
+test('mailbox - remove and re-add in one apply drops the old one', async function (t) {
+  const a = await create(t, { apply })
+  const b = await create(t, a.key, { apply })
+
+  await a.append(encode({ addWriter: b.local.id, mailbox: toJSON(mailbox(1)) }))
+  await a.append(encode({ readd: b.local.id }))
+
+  t.ok((await a.system.get(b.local.key)).isRemoved === false)
+  t.is(await a.system.getMailbox(b.local.key), null)
+
+  await a.append(encode({ addWriter: b.local.id, mailbox: toJSON(mailbox(2)) }))
+  await a.append(encode({ readd: b.local.id, mailbox: toJSON(mailbox(3)) }))
+
+  t.alike(await a.system.getMailbox(b.local.key), mailbox(3), 'a later one replaces it')
+})
+
+test('mailbox - a mailbox sent before removal in the same batch is dropped', async function (t) {
+  const a = await create(t, { apply })
+
+  await a.append(encode({ readd: a.local.id }), { mailbox: mailbox(1) })
+
+  t.ok((await a.system.get(a.local.key)).isRemoved === false)
+  t.is(await a.system.getMailbox(a.local.key), null)
 })
