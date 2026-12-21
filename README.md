@@ -81,6 +81,7 @@ Options:
   optimistic: true,              // allow optimistic writes from unknown writers
   isTrusted (key, reference) {}, // do we trust this writer, see Fast-forward
   mostRecentTrusted (target, reference) {}, // the head we vouch for, see Fast-forward
+  trustedPeers (reference) {},   // every writer we trust, see Fast-forward
   warmup (view) {},              // prepare a candidate view, see Fast-forward
   ackThreshold: 32,              // flushes we may fall behind before acking, see Acking
   fastForward: {}                // see Fast-forward
@@ -269,6 +270,14 @@ Return the oplog head you most recently vouched for, given the `target` view bei
 Called at flush time to stamp your own oplog (with your view as `target` and a `null` reference), and again per candidate during discovery.
 
 During discovery `target` is a view opened for the candidate. Reads through it wait for a peer for as long as the candidate stands, and fail once it is abandoned for a newer head or the db closes. Anything else the hook awaits is unbounded, so if it reaches beyond that view, put a timeout on it.
+
+#### `trustedPeers(reference)`
+
+Return the keys of every writer you trust, judged against the `reference` view. Optional.
+
+An untrusted peer only tracks so many writers at once, and past that cap a fast-forward is its only way forward. Once a wakeup finds the peer tracking half that many the hook is called, and the newest head of every writer it returns is tried as a fast-forward candidate alongside the ones found through wakeups, so the peer does not have to wait for a trusted writer to announce itself.
+
+The keys it returns are trusted as if `isTrusted` had accepted them. It is called again after a fast-forward lands if the peer is still past half the cap, and a hook that rejects is asked again on the next wakeup.
 
 #### `warmup(view)`
 
