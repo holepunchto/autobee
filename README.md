@@ -217,9 +217,18 @@ Add a writer by public key (Buffer or hex string). Options:
 
 ```js
 {
-  isIndexer: true // default
+  isIndexer: true, // default
+  mailbox: null // { algorithm, publicKey }, how to share an encrypted message with the writer
 }
 ```
+
+`mailbox.algorithm` is one of `Autobee.MailboxAlgorithm` (`SealedBox`, a 32 byte
+`crypto_box_seal` public key). Omitting it keeps the writer's current mailbox,
+the latest one set wins. Removing the writer deletes it.
+
+A writer can also set its own with `db.append(value, { mailbox })`, `value` may
+be `null`. Read them with `await db.system.getMailbox(key)` and
+`db.system.listMailboxes()`.
 
 #### `host.removeWriter(key)`
 

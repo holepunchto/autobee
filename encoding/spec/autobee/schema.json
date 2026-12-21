@@ -1047,6 +1047,75 @@
           "name": "drift",
           "type": "uint",
           "version": 1
+        },
+        {
+          "name": "mailbox",
+          "type": "@autobee/mailbox",
+          "version": 1
+        }
+      ]
+    },
+    {
+      "name": "mailbox-algorithm",
+      "namespace": "autobee",
+      "offset": 1,
+      "enum": [
+        {
+          "key": "SealedBox",
+          "version": 1
+        }
+      ],
+      "strings": false
+    },
+    {
+      "name": "mailbox",
+      "namespace": "autobee",
+      "compact": true,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "algorithm",
+          "required": true,
+          "type": "@autobee/mailbox-algorithm",
+          "version": 1
+        },
+        {
+          "name": "publicKey",
+          "required": true,
+          "type": "buffer",
+          "version": 1
+        }
+      ]
+    },
+    {
+      "name": "system-mailbox-v1",
+      "namespace": "autobee",
+      "compact": false,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "algorithm",
+          "required": true,
+          "type": "@autobee/mailbox-algorithm",
+          "version": 1
+        },
+        {
+          "name": "publicKey",
+          "required": true,
+          "type": "buffer",
+          "version": 1
+        }
+      ]
+    },
+    {
+      "name": "system-mailbox",
+      "namespace": "autobee",
+      "framed": true,
+      "versions": [
+        {
+          "type": "@autobee/system-mailbox-v1",
+          "map": null,
+          "version": 1
         }
       ]
     }

@@ -182,6 +182,7 @@ module.exports = class Autobee extends ReadyResource {
   }
 
   static GENESIS = EMPTY_HEAD
+  static MailboxAlgorithm = encoding.MailboxAlgorithm
 
   static isAutobee(auto) {
     return auto instanceof Autobee
@@ -1502,6 +1503,8 @@ module.exports = class Autobee extends ReadyResource {
     for (const node of batch) {
       this.system.addNode(node)
 
+      if (node.mailbox) this.system.setMailbox(node.key, node.mailbox)
+
       if (node.approvals) {
         for (const a of node.approvals) {
           await this.system.addWriter(a.key, {
@@ -1594,8 +1597,9 @@ module.exports = class Autobee extends ReadyResource {
   }
 
   // TODO: a mode that force appends now, a sparse offline peer waits on reads
-  async append(values, { optimistic = false } = {}) {
+  async append(values, { optimistic = false, mailbox = null } = {}) {
     if (this.closing) throw new Error('Autobee closed')
+    if (mailbox && !encoding.isMailbox(mailbox)) throw new Error('Invalid mailbox')
 
     this.stats.appends++
 
@@ -1642,7 +1646,8 @@ module.exports = class Autobee extends ReadyResource {
         i === 0 ? witness : null,
         i === 0 ? approvals : null,
         i === 0 ? hash : null,
-        drift
+        drift,
+        i === values.length - 1 ? mailbox : null
       )
       batch.push(node)
     }

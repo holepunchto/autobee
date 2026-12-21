@@ -408,6 +408,54 @@ auto.register({
 })
 
 auto.register({
+  name: 'mailbox-algorithm',
+  enum: ['SealedBox']
+})
+
+auto.register({
+  name: 'mailbox',
+  compact: true,
+  fields: [
+    {
+      name: 'algorithm',
+      type: '@autobee/mailbox-algorithm',
+      required: true
+    },
+    {
+      name: 'publicKey',
+      type: 'buffer',
+      required: true
+    }
+  ]
+})
+
+auto.register({
+  name: 'system-mailbox-v1',
+  fields: [
+    {
+      name: 'algorithm',
+      type: '@autobee/mailbox-algorithm',
+      required: true
+    },
+    {
+      name: 'publicKey',
+      type: 'buffer',
+      required: true
+    }
+  ]
+})
+
+auto.register({
+  name: 'system-mailbox',
+  versions: [
+    {
+      version: 1,
+      type: '@autobee/system-mailbox-v1'
+    }
+  ]
+})
+
+auto.register({
   name: 'oplog-message-v3',
   fields: [
     {
@@ -510,6 +558,10 @@ auto.register({
     {
       name: 'drift',
       type: 'uint'
+    },
+    {
+      name: 'mailbox',
+      type: '@autobee/mailbox'
     }
   ]
 })

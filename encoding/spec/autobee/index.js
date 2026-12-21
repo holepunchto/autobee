@@ -1236,7 +1236,8 @@ const encoding37 = {
       (m.value ? 64 : 0) |
       (m.hash ? 128 : 0) |
       (m.weightHint ? 256 : 0) |
-      (m.drift ? 512 : 0)
+      (m.drift ? 512 : 0) |
+      (m.mailbox ? 1024 : 0)
 
     c.uint.preencode(state, m.timestamp)
     encoding37_1.preencode(state, m.links)
@@ -1251,6 +1252,7 @@ const encoding37 = {
     if (m.hash) c.fixed8.preencode(state, m.hash)
     if (m.weightHint) c.uint.preencode(state, m.weightHint)
     if (m.drift) c.uint.preencode(state, m.drift)
+    if (m.mailbox) encoding39.preencode(state, m.mailbox)
   },
   encode(state, m) {
     const flags =
@@ -1263,7 +1265,8 @@ const encoding37 = {
       (m.value ? 64 : 0) |
       (m.hash ? 128 : 0) |
       (m.weightHint ? 256 : 0) |
-      (m.drift ? 512 : 0)
+      (m.drift ? 512 : 0) |
+      (m.mailbox ? 1024 : 0)
 
     c.uint.encode(state, m.timestamp)
     encoding37_1.encode(state, m.links)
@@ -1278,6 +1281,7 @@ const encoding37 = {
     if (m.hash) c.fixed8.encode(state, m.hash)
     if (m.weightHint) c.uint.encode(state, m.weightHint)
     if (m.drift) c.uint.encode(state, m.drift)
+    if (m.mailbox) encoding39.encode(state, m.mailbox)
   },
   decode(state) {
     const r0 = c.uint.decode(state)
@@ -1297,7 +1301,111 @@ const encoding37 = {
       value: (flags & 64) !== 0 ? c.buffer.decode(state) : null,
       hash: (flags & 128) !== 0 ? c.fixed8.decode(state) : null,
       weightHint: (flags & 256) !== 0 ? c.uint.decode(state) : 0,
-      drift: (flags & 512) !== 0 ? c.uint.decode(state) : 0
+      drift: (flags & 512) !== 0 ? c.uint.decode(state) : 0,
+      mailbox: (flags & 1024) !== 0 ? encoding39.decode(state) : null
+    }
+  }
+}
+
+const encoding38_enum = {
+  SealedBox: 1
+}
+
+// @autobee/mailbox-algorithm enum
+const encoding38 = {
+  preencode(state, m) {
+    state.end++ // max enum is 1 so always one byte
+  },
+  encode(state, m) {
+    if (m > 1) throw new Error('Unknown enum')
+    c.uint.encode(state, m)
+  },
+  decode(state) {
+    return c.uint.decode(state)
+  }
+}
+
+// @autobee/mailbox
+const encoding39 = {
+  preencode(state, m) {
+    encoding38.preencode(state, m.algorithm)
+    c.buffer.preencode(state, m.publicKey)
+  },
+  encode(state, m) {
+    encoding38.encode(state, m.algorithm)
+    c.buffer.encode(state, m.publicKey)
+  },
+  decode(state) {
+    const r0 = encoding38.decode(state)
+    const r1 = c.buffer.decode(state)
+
+    return {
+      algorithm: r0,
+      publicKey: r1
+    }
+  }
+}
+
+// @autobee/system-mailbox-v1
+const encoding40 = {
+  preencode(state, m) {
+    encoding38.preencode(state, m.algorithm)
+    c.buffer.preencode(state, m.publicKey)
+  },
+  encode(state, m) {
+    encoding38.encode(state, m.algorithm)
+    c.buffer.encode(state, m.publicKey)
+  },
+  decode(state) {
+    const r0 = encoding38.decode(state)
+    const r1 = c.buffer.decode(state)
+
+    return {
+      version: 0,
+      algorithm: r0,
+      publicKey: r1
+    }
+  }
+}
+
+const encoding41_0 = c.frame(encoding40) // framed version
+// @autobee/system-mailbox
+const encoding41 = {
+  preencode(state, m) {
+    const v = m.version ?? 1
+    c.uint.preencode(state, v)
+    switch (v) {
+      case 0:
+      case 1:
+        encoding41_0.preencode(state, m)
+        break
+      default:
+        throw new Error('Unsupported version')
+    }
+  },
+  encode(state, m) {
+    const v = m.version ?? 1
+    c.uint.encode(state, v)
+    switch (v) {
+      case 0:
+      case 1:
+        encoding41_0.encode(state, m)
+        break
+      default:
+        throw new Error('Unsupported version')
+    }
+  },
+  decode(state) {
+    const v = c.uint.decode(state)
+    switch (v) {
+      case 0:
+      case 1: {
+        const decoded = encoding41_0.decode(state)
+        decoded.version = v
+        return decoded
+      }
+      default:
+        throw new Error('Unsupported version')
     }
   }
 }
@@ -1331,6 +1439,8 @@ function decode(name, buffer, v = VERSION) {
 
 function getEnum(name) {
   switch (name) {
+    case '@autobee/mailbox-algorithm':
+      return encoding38_enum
     default:
       throw new Error('Enum not found ' + name)
   }
@@ -1414,6 +1524,14 @@ function getEncoding(name) {
       return encoding36
     case '@autobee/oplog-message-v4':
       return encoding37
+    case '@autobee/mailbox-algorithm':
+      return encoding38
+    case '@autobee/mailbox':
+      return encoding39
+    case '@autobee/system-mailbox-v1':
+      return encoding40
+    case '@autobee/system-mailbox':
+      return encoding41
     default:
       throw new Error('Encoder not found ' + name)
   }
