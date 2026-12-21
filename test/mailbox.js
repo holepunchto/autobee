@@ -2,6 +2,7 @@ const test = require('brittle')
 const b4a = require('b4a')
 const Corestore = require('corestore')
 const Autobee = require('../index.js')
+const encoding = require('../lib/encoding.js')
 const { create: createAuto, replicateAndSync, encode, decode } = require('./helpers')
 
 const { SealedBox } = Autobee.MailboxAlgorithm
@@ -322,4 +323,24 @@ test('mailbox - a mailbox sent before removal in the same batch is dropped', asy
 
   t.ok((await a.system.get(a.local.key)).isRemoved === false)
   t.is(await a.system.getMailbox(a.local.key), null)
+})
+
+test('mailbox - oplog version gates older decoders', async function (t) {
+  const a = await create(t, { apply })
+
+  const sent = []
+  a.on('appending', (nodes) => sent.push(...nodes))
+  await a.append(encode({ hello: true }), { mailbox: mailbox(1) })
+
+  t.is(sent[0].version, 5)
+
+  const block = encoding.encodeOplog(sent[0])
+  t.alike(encoding.decodeOplog(block).mailbox, mailbox(1))
+
+  const v4 = encoding.decodeOplog(encoding.encodeOplog({ ...sent[0], version: 4 }))
+  t.is(v4.version, 4)
+  t.is(v4.mailbox, null, 'older versions decode to the same shape')
+
+  block[0] = 6
+  t.exception(() => encoding.decodeOplog(block), 'an unknown version does not decode')
 })

@@ -561,6 +561,70 @@ auto.register({
     },
     {
       name: 'mailbox',
+      type: '@autobee/mailbox',
+      constant: null
+    }
+  ]
+})
+
+auto.register({
+  name: 'oplog-message-v5',
+  fields: [
+    {
+      name: 'timestamp',
+      type: 'uint',
+      required: true
+    },
+    {
+      name: 'links',
+      type: '@autobee/link',
+      array: true,
+      required: true
+    },
+    {
+      name: 'batch',
+      type: '@autobee/batch'
+    },
+    {
+      name: 'views',
+      type: '@autobee/views'
+    },
+    {
+      name: 'trusted',
+      type: '@autobee/link',
+      array: true
+    },
+    {
+      name: 'witness',
+      type: '@autobee/grant-witness'
+    },
+    {
+      name: 'approvals',
+      type: '@autobee/approval',
+      array: true
+    },
+    {
+      name: 'optimistic',
+      type: 'bool'
+    },
+    {
+      name: 'value',
+      type: 'buffer'
+    },
+    {
+      name: 'hash',
+      type: 'fixed8'
+    },
+    {
+      name: 'weightHint',
+      type: 'uint'
+    },
+    {
+      name: 'drift',
+      type: 'uint'
+    },
+    {
+      name: 'mailbox',
       type: '@autobee/mailbox'
     }
   ]
@@ -589,6 +653,10 @@ auto.register({
     {
       version: 4,
       type: '@autobee/oplog-message-v4'
+    },
+    {
+      version: 5,
+      type: '@autobee/oplog-message-v5'
     }
   ]
 })

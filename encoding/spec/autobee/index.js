@@ -982,7 +982,7 @@ const encoding29 = {
 // @autobee/oplog
 const encoding30 = {
   preencode(state, m) {
-    const v = m.version ?? 4
+    const v = m.version ?? 5
     c.uint.preencode(state, v)
     switch (v) {
       case 0:
@@ -1000,12 +1000,15 @@ const encoding30 = {
       case 4:
         encoding37.preencode(state, m)
         break
+      case 5:
+        encoding42.preencode(state, m)
+        break
       default:
         throw new Error('Unsupported version')
     }
   },
   encode(state, m) {
-    const v = m.version ?? 4
+    const v = m.version ?? 5
     c.uint.encode(state, v)
     switch (v) {
       case 0:
@@ -1022,6 +1025,9 @@ const encoding30 = {
         break
       case 4:
         encoding37.encode(state, m)
+        break
+      case 5:
+        encoding42.encode(state, m)
         break
       default:
         throw new Error('Unsupported version')
@@ -1053,6 +1059,11 @@ const encoding30 = {
       }
       case 4: {
         const decoded = encoding37.decode(state)
+        decoded.version = v
+        return decoded
+      }
+      case 5: {
+        const decoded = encoding42.decode(state)
         decoded.version = v
         return decoded
       }
@@ -1236,8 +1247,7 @@ const encoding37 = {
       (m.value ? 64 : 0) |
       (m.hash ? 128 : 0) |
       (m.weightHint ? 256 : 0) |
-      (m.drift ? 512 : 0) |
-      (m.mailbox ? 1024 : 0)
+      (m.drift ? 512 : 0)
 
     c.uint.preencode(state, m.timestamp)
     encoding37_1.preencode(state, m.links)
@@ -1252,7 +1262,6 @@ const encoding37 = {
     if (m.hash) c.fixed8.preencode(state, m.hash)
     if (m.weightHint) c.uint.preencode(state, m.weightHint)
     if (m.drift) c.uint.preencode(state, m.drift)
-    if (m.mailbox) encoding39.preencode(state, m.mailbox)
   },
   encode(state, m) {
     const flags =
@@ -1265,8 +1274,7 @@ const encoding37 = {
       (m.value ? 64 : 0) |
       (m.hash ? 128 : 0) |
       (m.weightHint ? 256 : 0) |
-      (m.drift ? 512 : 0) |
-      (m.mailbox ? 1024 : 0)
+      (m.drift ? 512 : 0)
 
     c.uint.encode(state, m.timestamp)
     encoding37_1.encode(state, m.links)
@@ -1281,7 +1289,6 @@ const encoding37 = {
     if (m.hash) c.fixed8.encode(state, m.hash)
     if (m.weightHint) c.uint.encode(state, m.weightHint)
     if (m.drift) c.uint.encode(state, m.drift)
-    if (m.mailbox) encoding39.encode(state, m.mailbox)
   },
   decode(state) {
     const r0 = c.uint.decode(state)
@@ -1302,7 +1309,7 @@ const encoding37 = {
       hash: (flags & 128) !== 0 ? c.fixed8.decode(state) : null,
       weightHint: (flags & 256) !== 0 ? c.uint.decode(state) : 0,
       drift: (flags & 512) !== 0 ? c.uint.decode(state) : 0,
-      mailbox: (flags & 1024) !== 0 ? encoding39.decode(state) : null
+      mailbox: null
     }
   }
 }
@@ -1410,6 +1417,93 @@ const encoding41 = {
   }
 }
 
+// @autobee/oplog-message-v5.approvals
+const encoding42_6 = encoding37_6
+
+// @autobee/oplog-message-v5
+const encoding42 = {
+  preencode(state, m) {
+    const flags =
+      (m.batch ? 1 : 0) |
+      (m.views ? 2 : 0) |
+      (m.trusted ? 4 : 0) |
+      (m.witness ? 8 : 0) |
+      (m.approvals ? 16 : 0) |
+      (m.optimistic ? 32 : 0) |
+      (m.value ? 64 : 0) |
+      (m.hash ? 128 : 0) |
+      (m.weightHint ? 256 : 0) |
+      (m.drift ? 512 : 0) |
+      (m.mailbox ? 1024 : 0)
+
+    c.uint.preencode(state, m.timestamp)
+    encoding42_1.preencode(state, m.links)
+    c.uint.preencode(state, flags)
+
+    if (m.batch) encoding24.preencode(state, m.batch)
+    if (m.views) encoding25.preencode(state, m.views)
+    if (m.trusted) encoding42_4.preencode(state, m.trusted)
+    if (m.witness) encoding35.preencode(state, m.witness)
+    if (m.approvals) encoding42_6.preencode(state, m.approvals)
+    if (m.value) c.buffer.preencode(state, m.value)
+    if (m.hash) c.fixed8.preencode(state, m.hash)
+    if (m.weightHint) c.uint.preencode(state, m.weightHint)
+    if (m.drift) c.uint.preencode(state, m.drift)
+    if (m.mailbox) encoding39.preencode(state, m.mailbox)
+  },
+  encode(state, m) {
+    const flags =
+      (m.batch ? 1 : 0) |
+      (m.views ? 2 : 0) |
+      (m.trusted ? 4 : 0) |
+      (m.witness ? 8 : 0) |
+      (m.approvals ? 16 : 0) |
+      (m.optimistic ? 32 : 0) |
+      (m.value ? 64 : 0) |
+      (m.hash ? 128 : 0) |
+      (m.weightHint ? 256 : 0) |
+      (m.drift ? 512 : 0) |
+      (m.mailbox ? 1024 : 0)
+
+    c.uint.encode(state, m.timestamp)
+    encoding42_1.encode(state, m.links)
+    c.uint.encode(state, flags)
+
+    if (m.batch) encoding24.encode(state, m.batch)
+    if (m.views) encoding25.encode(state, m.views)
+    if (m.trusted) encoding42_4.encode(state, m.trusted)
+    if (m.witness) encoding35.encode(state, m.witness)
+    if (m.approvals) encoding42_6.encode(state, m.approvals)
+    if (m.value) c.buffer.encode(state, m.value)
+    if (m.hash) c.fixed8.encode(state, m.hash)
+    if (m.weightHint) c.uint.encode(state, m.weightHint)
+    if (m.drift) c.uint.encode(state, m.drift)
+    if (m.mailbox) encoding39.encode(state, m.mailbox)
+  },
+  decode(state) {
+    const r0 = c.uint.decode(state)
+    const r1 = encoding42_1.decode(state)
+    const flags = c.uint.decode(state)
+
+    return {
+      version: 0,
+      timestamp: r0,
+      links: r1,
+      batch: (flags & 1) !== 0 ? encoding24.decode(state) : null,
+      views: (flags & 2) !== 0 ? encoding25.decode(state) : null,
+      trusted: (flags & 4) !== 0 ? encoding42_4.decode(state) : null,
+      witness: (flags & 8) !== 0 ? encoding35.decode(state) : null,
+      approvals: (flags & 16) !== 0 ? encoding42_6.decode(state) : null,
+      optimistic: (flags & 32) !== 0,
+      value: (flags & 64) !== 0 ? c.buffer.decode(state) : null,
+      hash: (flags & 128) !== 0 ? c.fixed8.decode(state) : null,
+      weightHint: (flags & 256) !== 0 ? c.uint.decode(state) : 0,
+      drift: (flags & 512) !== 0 ? c.uint.decode(state) : 0,
+      mailbox: (flags & 1024) !== 0 ? encoding39.decode(state) : null
+    }
+  }
+}
+
 // @autobee/system-info-v3.heads, deferred due to recusive use
 const encoding18_3 = c.array(encoding22)
 // @autobee/system-info-v3.indexers, deferred due to recusive use
@@ -1422,6 +1516,10 @@ const encoding29_8 = c.array(c.frame(encoding32))
 const encoding37_1 = encoding18_3
 // @autobee/oplog-message-v4.trusted, deferred due to recusive use
 const encoding37_4 = encoding18_3
+// @autobee/oplog-message-v5.links, deferred due to recusive use
+const encoding42_1 = encoding18_3
+// @autobee/oplog-message-v5.trusted, deferred due to recusive use
+const encoding42_4 = encoding18_3
 
 function setVersion(v) {
   version = v
@@ -1532,6 +1630,8 @@ function getEncoding(name) {
       return encoding40
     case '@autobee/system-mailbox':
       return encoding41
+    case '@autobee/oplog-message-v5':
+      return encoding42
     default:
       throw new Error('Encoder not found ' + name)
   }
