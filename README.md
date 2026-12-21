@@ -145,6 +145,28 @@ Trigger a new apply cycle. Useful after replication to process new data.
 
 Wait until the current apply cycle has finished.
 
+#### `await db.pause()`
+
+Stop admitting new batches to `apply`. No new batch is prepared, applied,
+replayed or undone while paused, and automatic acks wait. A batch already in
+progress is finished before the promise resolves, so a stalled batch can delay
+it. Do not await it from inside the batch it waits on: it is an external
+control.
+
+Replication, wakeup handling and eligible fast-forwards stay active; a landing
+does not resume apply. `update()` cannot override the pause, and the pause is
+in memory per instance rather than persisted.
+
+New appends reject while paused, before being queued or consuming pending
+approvals. An append already accepted before the pause stays pending until it
+is applied after resume, or rejects when the db closes; closing does not
+require resume. An already-applied local prefix is still flushed.
+
+#### `await db.resume()`
+
+Allow batches again and trigger a catch-up pass from the current head. Repeated
+calls are harmless; the last request wins.
+
 #### `await db.flush()`
 
 Wait until all known writers have been fully indexed.

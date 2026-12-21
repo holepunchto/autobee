@@ -9,7 +9,7 @@ const encoding = require('../lib/encoding.js')
 const topo = require('../lib/topo.js')
 const { AutobeeEncryption } = require('../lib/encryption.js')
 const { decodeBlock } = require('hyperbee2/lib/encoding.js')
-const { replicate, sync, recoveryPeers, remapped, caughtUp, moveTo } = require('./helpers')
+const { replicate, sync, recoveryPeers, remapped, caughtUp, moveTo, within } = require('./helpers')
 
 const skip = !['linux', 'darwin'].includes(os.platform())
 
@@ -192,6 +192,63 @@ test(
     t.is(state.length, B_CONFIRMED)
     t.is(state.last, 'm198', 'the handler could read the legacy view')
     t.is(await messageAt(b, B_CONFIRMED - 1), 'm198')
+  }
+)
+
+test(
+  'migration - pause during catch-up keeps the legacy boot record until resume',
+  { skip },
+  async function (t) {
+    const entered = Promise.withResolvers()
+    const release = Promise.withResolvers()
+    let held = false
+
+    try {
+      const dir = await t.tmp()
+      await copyFixture(t, 'b', dir)
+
+      const store = new Corestore(dir, { allowBackup: true })
+      const b = makeAutobee(
+        store,
+        {},
+        {
+          apply: async function (batch, view, host) {
+            if (!held) {
+              held = true
+              entered.resolve()
+              await release.promise
+            }
+            return apply(batch, view, host)
+          }
+        }
+      )
+      t.teardown(() => b.close())
+
+      await servePeers(t, store, FIXTURE, BASE_KEY)
+      await b.ready()
+      await within(entered.promise, 20000)
+
+      const paused = b.pause()
+      await new Promise(setImmediate)
+      release.resolve()
+      await within(paused, 20000)
+      await within(b.updated(), 20000)
+
+      t.ok(await b.local.getUserData('autobase/boot'), 'legacy boot record kept while paused')
+
+      await within(b.resume(), 20000)
+      t.is(
+        (await b.system.get(b.local.key)).length,
+        b.local.length,
+        'catch-up completed after resume'
+      )
+      t.absent(
+        await b.local.getUserData('autobase/boot'),
+        'legacy boot record cleared after resume'
+      )
+    } finally {
+      release.resolve()
+    }
   }
 )
 

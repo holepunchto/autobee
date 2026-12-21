@@ -128,15 +128,18 @@ module.exports = class Autobee extends ReadyResource {
     this._workingView = new ApplyView(this._workingBee, this)
 
     this._localSystemStart = 0
-    this._localSystemLength = 0
-    this._localFlushes = 0
     this._acking = false
     this._ackThreshold = handlers.ackThreshold || DEFAULT_ACK_THRESHOLD
     this._ackFlushes = -1
     this._localViewStart = 0
-    this._localViewLength = 0
 
     this._draining = null
+    this._paused = false
+    this._pauseEpoch = 0
+    this._batchActive = 0
+    this._flushingLocal = false
+    // shared waker for pause and queued appends: recheck state, never success
+    this._progressSignal = new Signal()
 
     this.legacyViews = handlers.legacyViews || []
 
@@ -177,6 +180,7 @@ module.exports = class Autobee extends ReadyResource {
     this._bootHeads = null
 
     this._catchupMigratedNodes = null
+    this._migratedCores = null
     this._migrating = false
     this._prebooting = null
 
@@ -425,7 +429,16 @@ module.exports = class Autobee extends ReadyResource {
   async _close() {
     this._interrupting = true
     this._bumpSignal.notify()
+    this._progressSignal.notify()
+
     if (this._remapper !== null) this._remapper.destroy()
+    await this._closeMigratedCores()
+
+    const pendingRotation = this._updateLocalCore
+    if (pendingRotation !== null && !b4a.equals(this.local.key, pendingRotation.key)) {
+      this._updateLocalCore = null
+      await pendingRotation.close().catch(safetyCatch)
+    }
 
     // the local core holds the exclusive lock but the local writer closes it
     // early in the teardown, so hand the lock to a detached session that
@@ -603,11 +616,15 @@ module.exports = class Autobee extends ReadyResource {
     if (result.migration) {
       this._migrating = true
       this._catchupMigratedNodes = result.migration.catchup
+      this._migratedCores = new Set()
 
       // ff boot invalidated by migration, unless nothing migrated
       if (system.length > 0) this.bootFrom = null
 
       for (const batch of result.migration.catchup) {
+        for (const node of batch) {
+          if (node.from) this._migratedCores.add(node.from)
+        }
         const { key, length } = batch[batch.length - 1]
         this.writers.wakeup(key, length)
       }
@@ -632,7 +649,6 @@ module.exports = class Autobee extends ReadyResource {
     // baseline before the guard opens so an early drain can't flush against stale offsets
     this._localSystemStart = this.system.bee.context.local.length
     this._localViewStart = this._workingBee.context.local.length
-    this._localFlushes = this.system.flushes
   }
 
   async _bootOnline() {
@@ -677,6 +693,45 @@ module.exports = class Autobee extends ReadyResource {
     return this._bump(false)
   }
 
+  async pause() {
+    this._paused = true
+    this._pauseEpoch++
+    if (!this._bootGuard.opened) await this._bootGuard.ready()
+
+    while (this._paused && !this.closing) {
+      if (this._batchActive === 0) {
+        if (!this._hasPendingLocal()) return
+        if (this._lastError === INTERRUPT) throw INTERRUPT
+      }
+
+      await this._progressSignal.wait()
+    }
+  }
+
+  resume() {
+    this._paused = false
+    this._progressSignal.notify()
+    return this._bump(false)
+  }
+
+  _hasPendingLocal() {
+    if (this._flushingLocal) return true
+    return !!this.writers && this.writers.localWriter.applied() > 0
+  }
+
+  _canRotate() {
+    return !this._interrupting && !this.appending && !this._migrating
+  }
+
+  _assertRotationAllowed() {
+    if (this.closing) throw new Error('Autobee closed')
+    if (!this._paused) return
+    if (this._migrating) {
+      throw new Error('Cannot rotate local writer while paused during migration')
+    }
+    if (this.appending) throw new Error('Autobee paused')
+  }
+
   async updated() {
     if (!this._bootGuard.opened) await this._bootGuard.ready()
     if (this._draining) return this._draining
@@ -700,6 +755,7 @@ module.exports = class Autobee extends ReadyResource {
     this._lastError = err
 
     if (err === INTERRUPT) {
+      this._progressSignal.notify()
       this.emit('interrupt', this.interrupted)
       this.emit('update')
       return
@@ -902,7 +958,7 @@ module.exports = class Autobee extends ReadyResource {
       // Anything expecting work to be done during bumpSoon should do it here
       while (!this._interrupting && this.bumping > 0) {
         // Ensure we catch updates during the drain (i.e. setLocal will bump)
-        if (this._updateLocalCore !== null) {
+        if (this._updateLocalCore !== null && this._canRotate()) {
           await this._rotateLocalWriter(this._updateLocalCore)
         }
 
@@ -915,6 +971,13 @@ module.exports = class Autobee extends ReadyResource {
         try {
           while (!this._interrupting) {
             await this._flushWakeup()
+            if (this._interrupting) break
+
+            // flush an applied prefix against its pre-landing views before a
+            // ready landing can reset the writer lengths under it
+            if (this._paused && this.writers.localWriter.applied() > 0) {
+              await this._flushLocal()
+            }
             if (this._interrupting) break
 
             const ff = this._nextFastForward()
@@ -945,6 +1008,16 @@ module.exports = class Autobee extends ReadyResource {
 
       if (this._needsUpdate) await this._update(changes, false)
       await this._storeBoot()
+
+      // a deferred rotation runs once its writer and migration are settled
+      if (
+        this.bumping === 0 &&
+        this._updateLocalCore !== null &&
+        this._canRotate() &&
+        !this.closing
+      ) {
+        this.bumpSoon()
+      }
 
       // bumps that landed during update or storeBoot get one more pass
       if (this.bumping === 0) break
@@ -1113,6 +1186,7 @@ module.exports = class Autobee extends ReadyResource {
     if (!key) key = Hypercore.key(manifest)
     // If the keys are the same, no need to rotate
     if (b4a.equals(key, this.local.key)) return
+    this._assertRotationAllowed()
 
     const encryption = this.encryptionKey ? this._getEncryptionProvider() : null
 
@@ -1123,13 +1197,25 @@ module.exports = class Autobee extends ReadyResource {
       exclusive: true,
       encryption
     })
-    await local.ready()
 
-    this._updateLocalCore = local
+    try {
+      await local.ready()
+      this._assertRotationAllowed()
 
-    let runs = 0
-    while (!this._interrupting && this.appending && runs++ < 16) await this.update()
-    this.bumpSoon()
+      this._updateLocalCore = local
+
+      let runs = 0
+      while (!this._interrupting && this.appending && runs++ < 16) {
+        await this.update()
+        this._assertRotationAllowed()
+      }
+
+      this.bumpSoon()
+    } catch (err) {
+      if (this._updateLocalCore === local) this._updateLocalCore = null
+      if (!b4a.equals(this.local.key, local.key)) await local.close().catch(safetyCatch)
+      throw err
+    }
   }
 
   async _rotateLocalWriter(newLocal) {
@@ -1222,33 +1308,42 @@ module.exports = class Autobee extends ReadyResource {
   // apply in linearizer order so the catchup never undoes. weights are fixed,
   // legacy nodes carry no witness
   async _bumpMigratedWriters() {
-    const opened = new Set()
-    let updated = false
+    const pending = this._catchupMigratedNodes
 
-    for (const batch of this._catchupMigratedNodes) {
-      for (const node of batch) {
-        if (node.from) opened.add(node.from)
-      }
-    }
+    let updated = false
+    let keep = false
 
     try {
-      for (const batch of this._catchupMigratedNodes) {
-        const weight = await resolveWeight(this, batch[0], true)
-        for (const node of batch) node.weight = weight
-      }
+      for (const batch of pending) await this._resolveWeight(batch, true)
 
       // linearize orders writers by their tail, the migrated batches stand in
-      const tails = this._catchupMigratedNodes.map((tail) => ({ tail }))
+      const tails = pending.map((tail) => ({ tail }))
+      const order = topo.linearize(tails).map((entry) => entry.tail)
 
-      for (const { tail } of topo.linearize(tails)) {
-        await this._processBatch(tail)
+      let i = 0
+      while (i < order.length) {
+        if (this._paused || this._interrupting) break
+
+        if (!(await this._processBatch(order[i]))) break
+
+        i++
         updated = true
       }
-    } finally {
-      for (const core of opened) await core.close()
-    }
 
-    return updated
+      const remaining = i < order.length ? order.slice(i) : null
+      this._catchupMigratedNodes = remaining
+      keep = this._paused && !this._interrupting && remaining !== null
+      return updated
+    } finally {
+      if (!keep) await this._closeMigratedCores()
+    }
+  }
+
+  async _closeMigratedCores() {
+    const cores = this._migratedCores
+    if (cores === null) return
+    this._migratedCores = null
+    await Promise.allSettled([...cores].map((core) => core.close()))
   }
 
   async _prefetchApprovals() {
@@ -1346,10 +1441,6 @@ module.exports = class Autobee extends ReadyResource {
 
     if (!approvals.length) return null
 
-    for (const a of approvals) {
-      this._approvedPending.set(b4a.toString(a.key, 'hex'), a.weight)
-    }
-
     return approvals
 
     async function fetchApproval(key, weight, approvals) {
@@ -1363,6 +1454,7 @@ module.exports = class Autobee extends ReadyResource {
   }
 
   async _appendAck() {
+    if (this._paused) return false
     if (!this._acking && !this._forceAck) return false
     if (!this.writers.writable) return false
 
@@ -1370,10 +1462,11 @@ module.exports = class Autobee extends ReadyResource {
 
     if (!this._forceAck) {
       if ((await this._flushesBehind()) < this._ackThreshold) return false
+      if (this._paused) return false
       if (await this._allHeadsTrusted()) return false
     }
 
-    if (this._ackHolds > 0) return false
+    if (this._paused || this._ackHolds > 0) return false
 
     const links = this.system.getLinks(this.local.key)
     const now = this._now()
@@ -1410,13 +1503,17 @@ module.exports = class Autobee extends ReadyResource {
   }
 
   async _bumpPendingWriters({ local = false } = {}) {
+    if (this._paused) {
+      if (!local) await this.writers.discover()
+      return false
+    }
+
     if (!local && this._catchupMigratedNodes !== null) {
       const updated = await this._bumpMigratedWriters()
-      this._catchupMigratedNodes = null
-      if (updated) {
-        this._needsUpdate = true
-        return true
-      }
+      if (updated) this._needsUpdate = true
+      if (this._paused) return false
+      if (updated) return true
+      if (this._catchupMigratedNodes !== null) return false
     }
 
     const batches = await this.writers.drain({ local })
@@ -1427,11 +1524,14 @@ module.exports = class Autobee extends ReadyResource {
     try {
       done = await this._processBatches(batches, true)
     } finally {
-      // the unapplied rest is loaded again
+      // the unapplied rest, including an undone replay suffix, is loaded again
       if (!done) this.writers.reset()
     }
 
     if (done) return true
+
+    // paused work is only retried by resume or a later bump
+    if (this._paused) return false
 
     // the main round lands it on its way round, a local flush cannot, so it
     // ends there and asks for one
@@ -1480,33 +1580,41 @@ module.exports = class Autobee extends ReadyResource {
 
     while (stack.length) {
       if (interruptible && this._nextFastForward() !== null) return false
+      if (this._paused) return false
 
       const batch = stack.pop()
-      const t = await this.prepareBatch(batch)
+      this._batchActive++
 
-      if (t.view) {
-        this._workingBee.move(t.view)
+      try {
+        const t = await this.prepareBatch(batch)
+
+        if (t.view) {
+          this._workingBee.move(t.view)
+          this._needsUpdate = true
+
+          // what is still to come is sorted into what we undid, so the tip is undone once
+          // a round: an unreadable claim does not count, a weight raised mid-round costs one
+          const pending = stack.reverse()
+          for (const b of pending) await this._resolveWeight(b, false)
+
+          const order = topo.merge(t.tip, pending)
+          stack.length = 0
+          for (let i = order.length - 1; i >= 0; i--) stack.push(order[i])
+          continue
+        }
+
+        if (b4a.equals(batch[0].key, this.key) && batch[0].length === 1) {
+          await this._host.addWriter(batch[0].key, { weight: this.bootstrapWeight })
+        }
+
+        await this._applyBatch(batch, batch[0].optimistic)
+
+        this.writers.resolved(batch[0].key, batch[batch.length - 1].length)
         this._needsUpdate = true
-
-        // what is still to come is sorted into what we undid, so the tip is undone once
-        // a round: an unreadable claim does not count, a weight raised mid-round costs one
-        const pending = stack.reverse()
-        for (const b of pending) await this._resolveWeight(b, false)
-
-        const order = topo.merge(t.tip, pending)
-        stack.length = 0
-        for (let i = order.length - 1; i >= 0; i--) stack.push(order[i])
-        continue
+      } finally {
+        this._batchActive--
+        if (this._paused) this._progressSignal.notify()
       }
-
-      if (b4a.equals(batch[0].key, this.key) && batch[0].length === 1) {
-        await this._host.addWriter(batch[0].key, { weight: this.bootstrapWeight })
-      }
-
-      await this._applyBatch(batch, batch[0].optimistic)
-
-      this.writers.resolved(batch[0].key, batch[batch.length - 1].length)
-      this._needsUpdate = true
     }
 
     return true
@@ -1556,9 +1664,21 @@ module.exports = class Autobee extends ReadyResource {
     if (this.system.promotions.changed) this._prefetchApprovals().catch(safetyCatch)
 
     if (local) {
-      this._localSystemLength = this.system.bee.context.local.length - this._localSystemStart
-      this._localViewLength = this._workingBee.context.local.length - this._localViewStart
-      this._localFlushes = this.system.flushes
+      const views = {
+        flushes: this.system.flushes,
+        system: {
+          key: this.system.bee.context.local.key,
+          start: this._localSystemStart,
+          length: this.system.bee.context.local.length - this._localSystemStart
+        },
+        view: {
+          key: this._workingBee.context.local.key,
+          start: this._localViewStart,
+          length: this._workingBee.context.local.length - this._localViewStart
+        }
+      }
+
+      for (const node of batch) node.appliedViews = views
     }
 
     // a writer added at the top weight is likely trusted, so its head is a fast-forward candidate
@@ -1587,7 +1707,7 @@ module.exports = class Autobee extends ReadyResource {
 
     await Promise.all(proms)
 
-    if (this._migrating) {
+    if (this._migrating && this._catchupMigratedNodes === null) {
       // clear legacy data
       await this.bootstrap.setUserData('autobase/local', null)
       await this.local.setUserData('autobase/boot', null)
@@ -1615,6 +1735,7 @@ module.exports = class Autobee extends ReadyResource {
   // TODO: a mode that force appends now, a sparse offline peer waits on reads
   async append(values, { optimistic = false, mailbox = null } = {}) {
     if (this.closing) throw new Error('Autobee closed')
+    if (this._paused) throw new Error('Autobee paused')
 
     if (mailbox) {
       mailbox = encoding.toMailbox(mailbox)
@@ -1627,13 +1748,22 @@ module.exports = class Autobee extends ReadyResource {
 
     if (!this._bootGuard.opened) await this._bootGuard.ready()
 
+    if (this._paused) throw new Error('Autobee paused')
+
     if (!optimistic && this.writers.localWriter.isRemoved) {
       throw new Error('Not writable')
     }
 
     await this.local.ready()
 
-    if (values.length > 0) mailbox = await this._mailbox.next(mailbox)
+    if (this._paused) throw new Error('Autobee paused')
+
+    const explicit = !!mailbox
+    const mailboxKey = explicit ? null : this.local.key
+    if (values.length > 0) {
+      mailbox = await this._mailbox.next(mailbox)
+      if (this._paused) throw new Error('Autobee paused')
+    }
 
     const links = this.system.getLinks(this.local.key)
     const hash = this.system.hash
@@ -1645,15 +1775,33 @@ module.exports = class Autobee extends ReadyResource {
     const batch = []
 
     const rec = await this.system.get(this.local.key)
+    if (this._paused) throw new Error('Autobee paused')
+
     let witness = null
     if (rec) {
       const hint = await this.system.grantHint(this.local.key)
+      if (this._paused) throw new Error('Autobee paused')
       if (hint && hint.weight > currentWeight(rec)) {
         witness = { weight: hint.weight, link: { key: hint.key, length: hint.length } }
       }
     }
 
+    const approvalHints = optimistic
+      ? null
+      : { changed: this.system.promotions.changed, check: this._approvalCheck }
     const approvals = optimistic ? null : await this._collectApprovals()
+
+    if (this._paused) {
+      this._rearmApprovalHints(approvalHints)
+      throw new Error('Autobee paused')
+    }
+
+    const pauseEpoch = this._pauseEpoch
+
+    // a mailbox publication or local rotation can make the lookup stale
+    if (!explicit && mailbox !== null && this._mailbox.isStale(mailbox, mailboxKey)) {
+      mailbox = null
+    }
 
     for (let i = 0; i < values.length; i++) {
       const value = values[i]
@@ -1674,6 +1822,14 @@ module.exports = class Autobee extends ReadyResource {
       batch.push(node)
     }
 
+    if (mailbox !== null && batch.length > 0) this._mailbox.markChecked(explicit)
+
+    if (approvals !== null) {
+      for (const a of approvals) {
+        this._approvedPending.set(b4a.toString(a.key, 'hex'), a.weight)
+      }
+    }
+
     const last = batch[batch.length - 1]
     let fastForwards = this.stats.fastForwards
 
@@ -1683,11 +1839,32 @@ module.exports = class Autobee extends ReadyResource {
     while (
       this.stats.fastForwards !== fastForwards &&
       this.writers.localWriter.queue.includes(last) &&
-      !this.closing
+      !this.closing &&
+      !this._paused
     ) {
       fastForwards = this.stats.fastForwards
       await this._bump(false)
     }
+
+    if (!last || this._pauseEpoch === pauseEpoch) return
+
+    if (this.writers.localWriter.queue.includes(last)) {
+      if (this.closing) throw new Error('Autobee closed')
+      if (this._interrupting) throw INTERRUPT
+
+      while (!last.flushed) {
+        await this._progressSignal.wait()
+        if (last.flushed) break
+        if (this._lastError === INTERRUPT) throw INTERRUPT
+        if (this.closing) throw new Error('Autobee closed')
+        if (this._interrupting) throw INTERRUPT
+      }
+    } else if (!last.flushed) {
+      if (this.closing) throw new Error('Autobee closed')
+      throw new Error('Autobee append not stored')
+    }
+
+    if (this._draining) await this._draining
   }
 
   async _flushLocal() {
@@ -1696,27 +1873,25 @@ module.exports = class Autobee extends ReadyResource {
       // a bump that applied a batch flags the update itself
     }
 
-    const flushed = await this.writers.flushLocal({
-      flushes: this._localFlushes,
-      system: {
-        key: this.system.bee.context.local.key,
-        start: this._localSystemStart,
-        length: this._localSystemLength
-      },
-      view: {
-        key: this._workingBee.context.local.key,
-        start: this._localViewStart,
-        length: this._localViewLength
-      }
-    })
+    const local = this.writers.localWriter
+    const applied = local.applied()
+    // the last surviving applied batch owns the stamp, not a later undone one
+    const views = applied > 0 ? local.queue[applied - 1].appliedViews : null
 
-    if (flushed) this._ackFlushes = this._localFlushes
+    this._flushingLocal = true
+    let flushed = false
+
+    try {
+      flushed = await this.writers.flushLocal(views)
+    } finally {
+      this._flushingLocal = false
+      if (flushed || this._paused) this._progressSignal.notify()
+    }
+
+    if (flushed) this._ackFlushes = views.flushes
 
     this._localSystemStart = this.system.bee.context.local.length
-    this._localSystemLength = 0
-    this._localFlushes = this.system.flushes
     this._localViewStart = this._workingBee.context.local.length
-    this._localViewLength = 0
   }
 
   // lands from the drain once the head is in hand, 'move-to' says when
@@ -1793,6 +1968,8 @@ module.exports = class Autobee extends ReadyResource {
     await this._applyWakeupHints()
 
     await this.writers.fastForwarded(ff)
+
+    if (this._paused) this._progressSignal.notify()
 
     this._wakeup.announceReached(reached.key, reached.length)
 
