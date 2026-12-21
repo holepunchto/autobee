@@ -17,7 +17,7 @@ const {
   DEFAULT_MANIFEST_VERSION
 } = require('./lib/constants.js')
 
-const { resolveWeight, currentWeight } = require('./lib/witness.js')
+const { resolveWeight, currentWeight, describeProof, verifyProof } = require('./lib/witness.js')
 const encoding = require('./lib/encoding.js')
 const { AutobeeEncryption, WriterEncryption, ViewEncryption } = require('./lib/encryption.js')
 const System = require('./lib/system.js')
@@ -255,6 +255,18 @@ module.exports = class Autobee extends ReadyResource {
   async _updateAcking() {
     if (this._interrupting) return
     this.setAcking(await this.isLocalTrusted())
+  }
+
+  async weightProof(key = this.local.key, { weight = 0 } = {}) {
+    if (!this._bootGuard.opened) await this._bootGuard.ready()
+    if (weight === 0) weight = currentWeight(await this.system.get(key))
+    if (weight === 0) return null
+    return describeProof(this, key, weight)
+  }
+
+  async verifyWeightProof(key, weight, chain, opts) {
+    if (!this._bootGuard.opened) await this._bootGuard.ready()
+    return verifyProof(this, key, weight, chain, opts)
   }
 
   // network free: only a migration needs peers, so ready() awaits the full
