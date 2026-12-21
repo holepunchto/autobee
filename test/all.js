@@ -21,6 +21,7 @@ async function runTests() {
   await import('./fast-forward.js')
   await import('./links.js')
   await import('./legacy-writer.js')
+  await import('./mailbox.js')
   await import('./migration.js')
   await import('./optimistic-race.js')
   await import('./perf.js')

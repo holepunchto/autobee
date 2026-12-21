@@ -329,7 +329,8 @@ function oplogLegacyMap(m) {
     optimistic: m.optimistic,
     value: m.value,
     weightHint: 0,
-    drift: 0
+    drift: 0,
+    mailbox: null
   }
 }
 

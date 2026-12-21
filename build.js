@@ -408,6 +408,54 @@ auto.register({
 })
 
 auto.register({
+  name: 'mailbox-algorithm',
+  enum: ['SealedBox']
+})
+
+auto.register({
+  name: 'mailbox',
+  compact: true,
+  fields: [
+    {
+      name: 'algorithm',
+      type: '@autobee/mailbox-algorithm',
+      required: true
+    },
+    {
+      name: 'publicKey',
+      type: 'buffer',
+      required: true
+    }
+  ]
+})
+
+auto.register({
+  name: 'system-mailbox-v1',
+  fields: [
+    {
+      name: 'algorithm',
+      type: '@autobee/mailbox-algorithm',
+      required: true
+    },
+    {
+      name: 'publicKey',
+      type: 'buffer',
+      required: true
+    }
+  ]
+})
+
+auto.register({
+  name: 'system-mailbox',
+  versions: [
+    {
+      version: 1,
+      type: '@autobee/system-mailbox-v1'
+    }
+  ]
+})
+
+auto.register({
   name: 'oplog-message-v3',
   fields: [
     {
@@ -510,6 +558,74 @@ auto.register({
     {
       name: 'drift',
       type: 'uint'
+    },
+    {
+      name: 'mailbox',
+      type: '@autobee/mailbox',
+      constant: null
+    }
+  ]
+})
+
+auto.register({
+  name: 'oplog-message-v5',
+  fields: [
+    {
+      name: 'timestamp',
+      type: 'uint',
+      required: true
+    },
+    {
+      name: 'links',
+      type: '@autobee/link',
+      array: true,
+      required: true
+    },
+    {
+      name: 'batch',
+      type: '@autobee/batch'
+    },
+    {
+      name: 'views',
+      type: '@autobee/views'
+    },
+    {
+      name: 'trusted',
+      type: '@autobee/link',
+      array: true
+    },
+    {
+      name: 'witness',
+      type: '@autobee/grant-witness'
+    },
+    {
+      name: 'approvals',
+      type: '@autobee/approval',
+      array: true
+    },
+    {
+      name: 'optimistic',
+      type: 'bool'
+    },
+    {
+      name: 'value',
+      type: 'buffer'
+    },
+    {
+      name: 'hash',
+      type: 'fixed8'
+    },
+    {
+      name: 'weightHint',
+      type: 'uint'
+    },
+    {
+      name: 'drift',
+      type: 'uint'
+    },
+    {
+      name: 'mailbox',
+      type: '@autobee/mailbox'
     }
   ]
 })
@@ -537,6 +653,10 @@ auto.register({
     {
       version: 4,
       type: '@autobee/oplog-message-v4'
+    },
+    {
+      version: 5,
+      type: '@autobee/oplog-message-v5'
     }
   ]
 })

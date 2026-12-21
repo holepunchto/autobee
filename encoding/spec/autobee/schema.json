@@ -812,6 +812,11 @@
           "type": "@autobee/oplog-message-v4",
           "map": null,
           "version": 4
+        },
+        {
+          "type": "@autobee/oplog-message-v5",
+          "map": null,
+          "version": 5
         }
       ]
     },
@@ -1046,6 +1051,154 @@
         {
           "name": "drift",
           "type": "uint",
+          "version": 1
+        },
+        {
+          "name": "mailbox",
+          "constant": null,
+          "type": "@autobee/mailbox",
+          "version": 1
+        }
+      ]
+    },
+    {
+      "name": "mailbox-algorithm",
+      "namespace": "autobee",
+      "offset": 1,
+      "enum": [
+        {
+          "key": "SealedBox",
+          "version": 1
+        }
+      ],
+      "strings": false
+    },
+    {
+      "name": "mailbox",
+      "namespace": "autobee",
+      "compact": true,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "algorithm",
+          "required": true,
+          "type": "@autobee/mailbox-algorithm",
+          "version": 1
+        },
+        {
+          "name": "publicKey",
+          "required": true,
+          "type": "buffer",
+          "version": 1
+        }
+      ]
+    },
+    {
+      "name": "system-mailbox-v1",
+      "namespace": "autobee",
+      "compact": false,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "algorithm",
+          "required": true,
+          "type": "@autobee/mailbox-algorithm",
+          "version": 1
+        },
+        {
+          "name": "publicKey",
+          "required": true,
+          "type": "buffer",
+          "version": 1
+        }
+      ]
+    },
+    {
+      "name": "system-mailbox",
+      "namespace": "autobee",
+      "framed": true,
+      "versions": [
+        {
+          "type": "@autobee/system-mailbox-v1",
+          "map": null,
+          "version": 1
+        }
+      ]
+    },
+    {
+      "name": "oplog-message-v5",
+      "namespace": "autobee",
+      "compact": false,
+      "flagsPosition": 2,
+      "fields": [
+        {
+          "name": "timestamp",
+          "required": true,
+          "type": "uint",
+          "version": 1
+        },
+        {
+          "name": "links",
+          "required": true,
+          "array": true,
+          "type": "@autobee/link",
+          "version": 1
+        },
+        {
+          "name": "batch",
+          "type": "@autobee/batch",
+          "version": 1
+        },
+        {
+          "name": "views",
+          "type": "@autobee/views",
+          "version": 1
+        },
+        {
+          "name": "trusted",
+          "array": true,
+          "type": "@autobee/link",
+          "version": 1
+        },
+        {
+          "name": "witness",
+          "type": "@autobee/grant-witness",
+          "version": 1
+        },
+        {
+          "name": "approvals",
+          "array": true,
+          "type": "@autobee/approval",
+          "version": 1
+        },
+        {
+          "name": "optimistic",
+          "type": "bool",
+          "version": 1
+        },
+        {
+          "name": "value",
+          "type": "buffer",
+          "version": 1
+        },
+        {
+          "name": "hash",
+          "type": "fixed8",
+          "version": 1
+        },
+        {
+          "name": "weightHint",
+          "type": "uint",
+          "version": 1
+        },
+        {
+          "name": "drift",
+          "type": "uint",
+          "version": 1
+        },
+        {
+          "name": "mailbox",
+          "type": "@autobee/mailbox",
           "version": 1
         }
       ]
