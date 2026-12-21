@@ -282,3 +282,13 @@ test('mailbox - local rotation keeps a constructor mailbox', async function (t) 
   t.alike(a.mailbox, mailbox(1))
   t.is(a.mailboxKeyPair, null)
 })
+
+test('mailbox - empty append does not consume the publication', async function (t) {
+  const a = await create(t, { apply, mailbox: mailbox(1) })
+
+  await a.append([])
+  t.is(await a.system.getMailbox(a.local.key), null)
+
+  await a.append(encode({ hello: true }))
+  t.alike(await a.system.getMailbox(a.local.key), mailbox(1))
+})

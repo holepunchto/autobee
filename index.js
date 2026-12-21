@@ -1633,7 +1633,7 @@ module.exports = class Autobee extends ReadyResource {
 
     await this.local.ready()
 
-    mailbox = await this._mailbox.next(mailbox)
+    if (values.length > 0) mailbox = await this._mailbox.next(mailbox)
 
     const links = this.system.getLinks(this.local.key)
     const hash = this.system.hash
