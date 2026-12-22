@@ -122,7 +122,7 @@ module.exports = class Autobee extends ReadyResource {
     this.trusted = new TrustedPeers(this, handlers)
 
     this._moveTo = null
-    this._bumpSignal = new Signal()
+    this._resumeSignal = new Signal()
 
     this._workingBee = bee
     this._workingView = new ApplyView(this._workingBee, this)
@@ -137,6 +137,8 @@ module.exports = class Autobee extends ReadyResource {
     this._localViewLength = 0
 
     this._draining = null
+    this._pause = null
+    this._active = false
 
     this.legacyViews = handlers.legacyViews || []
 
@@ -424,7 +426,7 @@ module.exports = class Autobee extends ReadyResource {
 
   async _close() {
     this._interrupting = true
-    this._bumpSignal.notify()
+    this._resumeSignal.notify()
     if (this._remapper !== null) this._remapper.destroy()
 
     // the local core holds the exclusive lock but the local writer closes it
@@ -655,7 +657,6 @@ module.exports = class Autobee extends ReadyResource {
   }
 
   bumpSoon() {
-    this._bumpSignal.notify()
     this._bump(false).catch(safetyCatch)
   }
 
@@ -681,6 +682,29 @@ module.exports = class Autobee extends ReadyResource {
     if (!this._bootGuard.opened) await this._bootGuard.ready()
     if (this._draining) return this._draining
     return Promise.resolve()
+  }
+
+  pause() {
+    if (this._pause === null) {
+      const pause = (this._pause = Promise.withResolvers())
+      if (!this._active) pause.resolve()
+    }
+
+    return this._pause.promise
+  }
+
+  resume() {
+    if (this._pause === null) return
+
+    const pause = this._pause
+    this._pause = null
+    pause.resolve()
+    this._resumeSignal.notify()
+  }
+
+  _clearActive() {
+    this._active = false
+    if (this._pause !== null) this._pause.resolve()
   }
 
   interrupt(reason) {
@@ -902,7 +926,7 @@ module.exports = class Autobee extends ReadyResource {
       // Anything expecting work to be done during bumpSoon should do it here
       while (!this._interrupting && this.bumping > 0) {
         // Ensure we catch updates during the drain (i.e. setLocal will bump)
-        if (this._updateLocalCore !== null) {
+        if (this._updateLocalCore !== null && !this.appending) {
           await this._rotateLocalWriter(this._updateLocalCore)
         }
 
@@ -917,10 +941,22 @@ module.exports = class Autobee extends ReadyResource {
             await this._flushWakeup()
             if (this._interrupting) break
 
-            const ff = this._nextFastForward()
+            let ff = this._nextFastForward()
 
             if (ff !== null) {
-              await this._applyFastForward(ff)
+              while (this._pause !== null && !this._interrupting) {
+                await this._resumeSignal.wait()
+                ff = this._nextFastForward()
+              }
+              if (this._interrupting) break
+              if (ff === null) continue
+
+              this._active = true
+              try {
+                await this._applyFastForward(ff)
+              } finally {
+                this._clearActive()
+              }
               if (changes) changes.track()
               this._needsUpdate = false
               break // revaluate conditions...
@@ -1423,10 +1459,12 @@ module.exports = class Autobee extends ReadyResource {
     if (batches.length === 0) return false
 
     let done = false
+    this._active = true
 
     try {
       done = await this._processBatches(batches, true)
     } finally {
+      this._clearActive()
       // the unapplied rest is loaded again
       if (!done) this.writers.reset()
     }
@@ -1479,6 +1517,14 @@ module.exports = class Autobee extends ReadyResource {
     const stack = batches.reverse()
 
     while (stack.length) {
+      if (interruptible && this._pause !== null) {
+        while (this._pause !== null && !this._interrupting) {
+          this._pause.resolve()
+          await this._resumeSignal.wait()
+        }
+        if (this._interrupting) return false
+      }
+
       if (interruptible && this._nextFastForward() !== null) return false
 
       const batch = stack.pop()
@@ -1654,12 +1700,13 @@ module.exports = class Autobee extends ReadyResource {
     }
 
     const approvals = optimistic ? null : await this._collectApprovals()
+    const writer = this.writers.localWriter
 
     for (let i = 0; i < values.length; i++) {
       const value = values[i]
       const buffer = typeof value === 'string' ? b4a.from(value) : value
       const lnk = i === 0 ? links : []
-      const node = this.writers.appendLocal(
+      const node = writer.append(
         buffer,
         t,
         { start: i, end: values.length - 1 - i },
@@ -1687,6 +1734,10 @@ module.exports = class Autobee extends ReadyResource {
     ) {
       fastForwards = this.stats.fastForwards
       await this._bump(false)
+    }
+
+    if (last !== undefined && this.closing && writer.latestLength < last.length) {
+      throw new Error('Autobee closed')
     }
   }
 
