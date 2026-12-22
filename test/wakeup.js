@@ -305,6 +305,45 @@ test('wakeup - previous drain does not skip an unknown optimistic writer', async
   t.ok(info && info.length === auto4.local.length, 'auto4 node applied after reopen')
 })
 
+test('wakeup - nodes an older version could not decode are applied after an update', async function (t) {
+  const dir = await t.tmp()
+
+  const auto1 = await create(t)
+  const auto2 = await create(t, auto1.key, { storage: dir, isTrusted: () => false })
+  const auto3 = await create(t, auto1.key)
+
+  await auto1.append(encode({ addWriter: auto2.local.id, weight: 1 }))
+  await replicateAndSync(auto1, auto2, auto3)
+
+  const { decodeOplog } = encoding
+  t.teardown(() => (encoding.decodeOplog = decodeOplog))
+  encoding.decodeOplog = () => {
+    throw new Error('Unsupported version')
+  }
+
+  const done = replicate(auto1, auto2, auto3)
+  await auto1.append(encode({ hello: 'world' }))
+  await auto3.append(encode({ hello: 'optimistic' }), { optimistic: true })
+  await waitFor(() => auto2.writers.undecodable.size === 2)
+  await done()
+
+  await auto2.append(encode({ hello: 'head' })) // a system head would be opened on boot either way
+
+  // hinted again when it can not open more writers
+  auto2.writers.maxUntrustedWriters = 0
+  auto2._onGroupUpdate({ key: auto1.local.key, length: 2 })
+  await auto2.update()
+  await auto2.close()
+
+  encoding.decodeOplog = decodeOplog
+
+  const reopened = await create(t, auto1.key, { storage: dir })
+  await reopened.update()
+
+  t.is((await reopened.system.get(auto1.local.key)).length, 2, 'applied after the update')
+  t.ok(await reopened.system.get(auto3.local.key), 'also from a writer that was not added yet')
+})
+
 test('wakeup - handle malicious wakeup', async function (t) {
   const auto1 = await create(t)
   await auto1.append(encode({ hello: 'world' }))
