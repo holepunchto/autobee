@@ -145,6 +145,23 @@ Trigger a new apply cycle. Useful after replication to process new data.
 
 Wait until the current apply cycle has finished.
 
+#### `await db.pause()`
+
+Stop admitting ordinary apply batches and fast-forward landings at the next batch
+boundary; an admitted batch or landing finishes first, then this resolves. Fast-forwards,
+including `moveTo()`, wait for `resume()` while replication continues. Pending appends
+and `update()` may wait, though an idle `update()` can still finish while paused. Legacy
+migration is not paused. Call externally, never from inside `apply`, and do not await
+`pause()` from a hook the boundary itself awaits (such as a landing's `update` hook):
+the landing awaits the hook before acknowledging pause, so it deadlocks. Closing
+unblocks a paused drain without `resume()`.
+
+#### `db.resume()`
+
+Synchronously release paused work (safe to await, does not join the drain); it does
+not wait for catch-up. Repeated `pause()` calls share the current pause; `resume()`
+releases it, including one superseded by an immediate re-pause. No state is persisted.
+
 #### `await db.flush()`
 
 Wait until all known writers have been fully indexed.
