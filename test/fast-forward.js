@@ -1349,6 +1349,14 @@ test('a head refused before its writer was known is landed on once its grant app
 })
 
 test('a rewind before the grant keeps a queued append pending until replay', async function (t) {
+  await rewindBeforeGrant(t, false)
+})
+
+test('a rewind before the grant rejects a queued append on close', async function (t) {
+  await rewindBeforeGrant(t, true)
+})
+
+async function rewindBeforeGrant(t, close) {
   const a = await create(t)
   await a.append(encode({ value: 'setup' }))
   const preGrant = { key: a.local.key, length: a.local.length }
@@ -1378,7 +1386,7 @@ test('a rewind before the grant keeps a queued append pending until replay', asy
   b.on('error', (err) => t.fail(err.message))
 
   const c = await create(t, a.key, { fastForward: false })
-  const done = replicate(a, b, c)
+  let done = replicate(a, b, c)
   let landed = null
   const onMoveTo = (to) => (landed = to)
   b.once('move-to', onMoveTo)
@@ -1399,18 +1407,41 @@ test('a rewind before the grant keeps a queued append pending until replay', asy
     await c.append(encode({ value: 'remote' }))
     await within(applyHeld.promise)
 
-    const atFulfill = b.append(encode({ value: 'queued' })).then(
-      () => [landed, b.local.length],
-      (err) => err.message
+    let result = null
+    const appending = b.append(encode({ value: 'queued' })).then(
+      () => (result = [landed, b.local.length]),
+      (err) => (result = err.message)
     )
     await waitFor(() => b.appending && b.writers.nextFastForward() !== null)
+
+    // drop the peer and the cached grant so replay waits for it to come back
+    await within(done())
+    done = null
+    const grant = b.openCore(a.local.key)
+    await grant.ready()
+    try {
+      await grant.clear(preGrant.length, preGrant.length + 1)
+    } finally {
+      await grant.close()
+    }
+
     applyGate.resolve()
-    t.alike(await within(atFulfill), [preGrantHead, 1], 'the append waited for the rewind')
+    await waitFor(() => landed !== null && !b.busy)
+    t.is(result, null, 'the queued append is still pending without the grant')
+
+    if (close) {
+      const closing = b.close()
+      t.is(await within(appending), 'Autobee closed', 'closing rejects the unpersisted append')
+      await within(closing)
+    } else {
+      done = replicate(a, b)
+      t.alike(await within(appending), [preGrantHead, 1], 'the append waited for replay')
+    }
   } finally {
     b.removeListener('move-to', onMoveTo)
     applyHeld.resolve()
     applyGate.resolve()
-    await done()
+    if (done) await within(done())
     await Promise.all([a.close(), b.close(), c.close()])
   }
-})
+}

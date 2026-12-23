@@ -425,6 +425,7 @@ module.exports = class Autobee extends ReadyResource {
   async _close() {
     this._interrupting = true
     this._bumpSignal.notify()
+    if (this.writers) this.writers.localWriter.latestSignal.notify()
     if (this._remapper !== null) this._remapper.destroy()
 
     // the local core holds the exclusive lock but the local writer closes it
@@ -700,6 +701,7 @@ module.exports = class Autobee extends ReadyResource {
     this._lastError = err
 
     if (err === INTERRUPT) {
+      if (this.writers) this.writers.localWriter.latestSignal.notify()
       this.emit('interrupt', this.interrupted)
       this.emit('update')
       return
@@ -902,7 +904,7 @@ module.exports = class Autobee extends ReadyResource {
       // Anything expecting work to be done during bumpSoon should do it here
       while (!this._interrupting && this.bumping > 0) {
         // Ensure we catch updates during the drain (i.e. setLocal will bump)
-        if (this._updateLocalCore !== null) {
+        if (this._updateLocalCore !== null && !this.appending) {
           await this._rotateLocalWriter(this._updateLocalCore)
         }
 
@@ -1654,12 +1656,13 @@ module.exports = class Autobee extends ReadyResource {
     }
 
     const approvals = optimistic ? null : await this._collectApprovals()
+    const writer = this.writers.localWriter
 
     for (let i = 0; i < values.length; i++) {
       const value = values[i]
       const buffer = typeof value === 'string' ? b4a.from(value) : value
       const lnk = i === 0 ? links : []
-      const node = this.writers.appendLocal(
+      const node = writer.append(
         buffer,
         t,
         { start: i, end: values.length - 1 - i },
@@ -1682,11 +1685,26 @@ module.exports = class Autobee extends ReadyResource {
     // a fast-forward can take a drain over before our nodes went in
     while (
       this.stats.fastForwards !== fastForwards &&
-      this.writers.localWriter.queue.includes(last) &&
+      writer.queue.includes(last) &&
       !this.closing
     ) {
       fastForwards = this.stats.fastForwards
       await this._bump(false)
+    }
+
+    if (last === undefined || writer.latestLength >= last.length) return
+
+    if (!this.closing && !writer.isReplayStalled(last)) return
+
+    // flushedLength only covers storage already in flight, latestLength confirms it
+    while (writer.latestLength < last.length) {
+      if (
+        (this.closing || this._interrupting || writer.isClosed) &&
+        writer.flushedLength < last.length
+      ) {
+        throw this._lastError || new Error('Autobee closed')
+      }
+      await writer.latestSignal.wait()
     }
   }
 
