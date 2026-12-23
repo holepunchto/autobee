@@ -15,7 +15,8 @@ const {
   dump,
   moveTo,
   apply,
-  waitFor
+  waitFor,
+  within
 } = require('./helpers')
 
 // predates the moveTo removal
@@ -1345,4 +1346,64 @@ test('a head refused before its writer was known is landed on once its grant app
   t.ok(await same(top, mirror), 'and converged')
 
   await done()
+})
+
+test('a rewind before the grant keeps a queued append pending until replay', async function (t) {
+  const a = await create(t)
+  await a.append(encode({ value: 'setup' }))
+  const preGrant = { key: a.local.key, length: a.local.length }
+  const head = a.views()[2]
+  const preGrantHead = { key: head.key, length: head.length }
+
+  const applyHeld = Promise.withResolvers()
+  const applyGate = Promise.withResolvers()
+  let warmed = false
+  let armed = false
+
+  const b = await create(t, a.key, {
+    fastForward: false,
+    warmup: () => {
+      warmed = true
+      return applyHeld.promise
+    },
+    async apply(nodes, view, host) {
+      if (armed) {
+        armed = false
+        applyHeld.resolve()
+        await applyGate.promise
+      }
+      await apply(nodes, view, host)
+    }
+  })
+  b.on('error', (err) => t.fail(err.message))
+
+  const done = replicate(a, b)
+  let landed = null
+  const onMoveTo = (to) => (landed = to)
+  b.once('move-to', onMoveTo)
+  try {
+    await a.append(encode({ addWriter: b.local.id, weight: 1 }))
+    await waitFor(() => b.writable)
+
+    b.moveTo(preGrant)
+    await waitFor(() => warmed)
+
+    armed = true
+    await a.append(encode({ value: 'remote' }))
+    await within(applyHeld.promise)
+
+    const atFulfill = b.append(encode({ value: 'queued' })).then(
+      () => [landed, b.local.length],
+      (err) => err.message
+    )
+    await waitFor(() => b.appending && b.writers.nextFastForward() !== null)
+    applyGate.resolve()
+    t.alike(await within(atFulfill), [preGrantHead, 1], 'the append waited for the rewind')
+  } finally {
+    b.removeListener('move-to', onMoveTo)
+    applyHeld.resolve()
+    applyGate.resolve()
+    await done()
+    await Promise.all([a.close(), b.close()])
+  }
 })
