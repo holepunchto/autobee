@@ -1377,19 +1377,26 @@ test('a rewind before the grant keeps a queued append pending until replay', asy
   })
   b.on('error', (err) => t.fail(err.message))
 
-  const done = replicate(a, b)
+  const c = await create(t, a.key, { fastForward: false })
+  const done = replicate(a, b, c)
   let landed = null
   const onMoveTo = (to) => (landed = to)
   b.once('move-to', onMoveTo)
   try {
+    // B first, C last: C becomes writable only after both grants are applied
     await a.append(encode({ addWriter: b.local.id, weight: 1 }))
-    await waitFor(() => b.writable)
+    await a.append(encode({ addWriter: c.local.id, weight: 1 }))
+    await waitFor(() => b.writable && c.writable)
+
+    // C covers A: B drops A and A stops advertising itself before the rewind
+    await c.append(encode({ value: 'first' }))
+    await waitFor(() => !a.writers.localWriter.isHead && !b.writers.has(a.local.key))
 
     b.moveTo(preGrant)
-    await waitFor(() => warmed)
+    await waitFor(() => warmed && !b.writers.has(a.local.key))
 
     armed = true
-    await a.append(encode({ value: 'remote' }))
+    await c.append(encode({ value: 'remote' }))
     await within(applyHeld.promise)
 
     const atFulfill = b.append(encode({ value: 'queued' })).then(
@@ -1404,6 +1411,6 @@ test('a rewind before the grant keeps a queued append pending until replay', asy
     applyHeld.resolve()
     applyGate.resolve()
     await done()
-    await Promise.all([a.close(), b.close()])
+    await Promise.all([a.close(), b.close(), c.close()])
   }
 })
