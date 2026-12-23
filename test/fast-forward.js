@@ -1349,16 +1349,31 @@ test('a head refused before its writer was known is landed on once its grant app
 })
 
 test('a rewind before the grant keeps a queued append pending until replay', async function (t) {
+  await rewindBeforeGrant(t, 'pending')
+})
+
+test('a rewind before the grant waits for storage after a pre-grant optimistic ack', async function (t) {
+  await rewindBeforeGrant(t, 'pending', true)
+})
+
+test('a rewind before the grant rejects a queued append on close', async function (t) {
+  await rewindBeforeGrant(t, 'close')
+})
+
+test('a rewind before the grant rejects a queued append interrupted during replay', async function (t) {
+  await rewindBeforeGrant(t, 'interrupt')
+})
+
+async function rewindBeforeGrant(t, mode, optimisticAck = false) {
   const a = await create(t)
   await a.append(encode({ value: 'setup' }))
-  const preGrant = { key: a.local.key, length: a.local.length }
-  const head = a.views()[2]
-  const preGrantHead = { key: head.key, length: head.length }
 
+  const hasNode = (nodes, key) => nodes.some((node) => b4a.equals(node.key, key))
   const applyHeld = Promise.withResolvers()
   const applyGate = Promise.withResolvers()
   let warmed = false
   let armed = false
+  let landed = null
 
   const b = await create(t, a.key, {
     fastForward: false,
@@ -1372,17 +1387,40 @@ test('a rewind before the grant keeps a queued append pending until replay', asy
         applyHeld.resolve()
         await applyGate.promise
       }
+      if (mode === 'interrupt' && landed !== null && b.writable && hasNode(nodes, b.local.key)) {
+        host.interrupt('stop')
+      }
       await apply(nodes, view, host)
     }
   })
   b.on('error', (err) => t.fail(err.message))
 
   const c = await create(t, a.key, { fastForward: false })
-  const done = replicate(a, b, c)
-  let landed = null
+  let done = replicate(a, b, c)
   const onMoveTo = (to) => (landed = to)
   b.once('move-to', onMoveTo)
   try {
+    if (optimisticAck) {
+      await waitFor(() => b.system.flushes > 0)
+      await b.append(encode({ value: 'optimistic' }), { optimistic: true })
+      t.is(b.local.length, 1, 'the optimistic op is stored without a grant')
+      await a.wakeup({ key: b.local.key, length: 1 })
+      await waitFor(async () => (await a.system.get(b.local.key))?.isRemoved)
+      await a.append(encode({ value: 'pre-grant anchor' }))
+    }
+
+    const preGrant = { key: a.local.key, length: a.local.length }
+    const head = a.views()[2]
+    const preGrantHead = { key: head.key, length: head.length }
+
+    if (optimisticAck) {
+      await waitFor(async () => (await b.system.get(a.local.key))?.length >= preGrant.length)
+      // null keeps the replay's userBatch empty so it does not read the rewound view
+      await b.append(null, { optimistic: true })
+      await a.wakeup({ key: b.local.key, length: 2 })
+      await waitFor(async () => (await a.system.get(b.local.key))?.length === 2)
+    }
+
     // B first, C last: C becomes writable only after both grants are applied
     await a.append(encode({ addWriter: b.local.id, weight: 1 }))
     await a.append(encode({ addWriter: c.local.id, weight: 1 }))
@@ -1399,18 +1437,55 @@ test('a rewind before the grant keeps a queued append pending until replay', asy
     await c.append(encode({ value: 'remote' }))
     await within(applyHeld.promise)
 
-    const atFulfill = b.append(encode({ value: 'queued' })).then(
-      () => [landed, b.local.length],
-      (err) => err.message
+    let result = null
+    const appending = b.append(encode({ value: 'queued' })).then(
+      () => (result = [landed, b.local.length]),
+      (err) => (result = err.message)
     )
     await waitFor(() => b.appending && b.writers.nextFastForward() !== null)
+
+    // drop the peer and the cached grant so replay waits for it to come back
+    await within(done())
+    done = null
+    const grant = b.openCore(a.local.key)
+    await grant.ready()
+    try {
+      await grant.clear(preGrant.length, preGrant.length + 1)
+    } finally {
+      await grant.close()
+    }
+
     applyGate.resolve()
-    t.alike(await within(atFulfill), [preGrantHead, 1], 'the append waited for the rewind')
+    await waitFor(() => landed !== null && !b.busy)
+    t.is(result, null, 'the queued append is still pending without the grant')
+    if (optimisticAck) t.is(b.local.length, 2, 'the optimistic ops stay at length 2 offline')
+
+    if (mode === 'close') {
+      await within(b.append(encode({ value: 'optimistic' }), { optimistic: true }))
+      t.is(result, null, 'the optimistic append does not release the ordinary append')
+      const closing = b.close()
+      t.is(await within(appending), 'Autobee closed', 'closing rejects the unpersisted append')
+      await within(closing)
+    } else if (mode === 'interrupt') {
+      done = replicate(a, b)
+      t.is(await within(appending), 'Apply interrupted', 'the interrupted append rejects')
+      t.is(b.local.length, 0, 'the queued append was not stored')
+    } else {
+      done = replicate(a, b)
+      t.alike(
+        await within(appending),
+        [preGrantHead, optimisticAck ? 3 : 1],
+        'the append waited for replay'
+      )
+    }
   } finally {
     b.removeListener('move-to', onMoveTo)
     applyHeld.resolve()
     applyGate.resolve()
-    await done()
-    await Promise.all([a.close(), b.close(), c.close()])
+    try {
+      if (done) await within(done())
+    } finally {
+      await within(Promise.all([a.close(), b.close(), c.close()]))
+    }
   }
-})
+}

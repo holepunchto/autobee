@@ -232,6 +232,27 @@ test('basic - append during bump', async function (t) {
   t.ok(auto.writable)
 })
 
+test('basic - an interrupted append rejects without storing', async function (t) {
+  let armed = false
+
+  const auto = await create(t, {
+    async apply(nodes, view, host) {
+      if (armed) {
+        armed = false
+        host.interrupt('stop')
+      }
+      await apply(nodes, view, host)
+    }
+  })
+
+  await auto.append(encode({ hello: 'stored' }))
+  const before = auto.local.length
+  armed = true
+
+  await t.exception(auto.append(encode({ hello: 'world' })), /Apply interrupted/)
+  t.is(auto.local.length, before, 'the interrupted append was not stored')
+})
+
 test('basic - appending/appended emit the same nodes at the expected time', async function (t) {
   t.plan(3)
 
