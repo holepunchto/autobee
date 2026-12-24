@@ -1710,17 +1710,13 @@ module.exports = class Autobee extends ReadyResource {
 
     if (!this.closing && crossed && writer.isRemoved && !this._interrupting) {
       const waiting = await writer.needsReplayLinks(last, admissionHead)
-      const stopped = this.closing || this._interrupting || writer.isClosed
       // a restored grant still has to wait for storage
-      if (!waiting && writer.isRemoved && !stopped) return
+      if (!waiting && writer.isRemoved && !writer.stopped) return
     }
 
-    // flushedLength only covers storage already in flight, latestLength confirms it
+    // flushedLength can count an append in flight; latestLength is stored
     while (writer.latestLength < last.length) {
-      if (
-        (this.closing || this._interrupting || writer.isClosed) &&
-        writer.flushedLength < last.length
-      ) {
+      if (writer.stopped && writer.flushedLength < last.length) {
         throw this._lastError || new Error('Autobee closed')
       }
       await writer.latestSignal.wait()
