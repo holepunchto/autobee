@@ -425,6 +425,7 @@ module.exports = class Autobee extends ReadyResource {
   async _close() {
     this._interrupting = true
     this._bumpSignal.notify()
+    if (this.writers) this.writers.localWriter.latestSignal.notify()
     if (this._remapper !== null) this._remapper.destroy()
 
     // the local core holds the exclusive lock but the local writer closes it
@@ -700,6 +701,7 @@ module.exports = class Autobee extends ReadyResource {
     this._lastError = err
 
     if (err === INTERRUPT) {
+      if (this.writers) this.writers.localWriter.latestSignal.notify()
       this.emit('interrupt', this.interrupted)
       this.emit('update')
       return
@@ -902,7 +904,7 @@ module.exports = class Autobee extends ReadyResource {
       // Anything expecting work to be done during bumpSoon should do it here
       while (!this._interrupting && this.bumping > 0) {
         // Ensure we catch updates during the drain (i.e. setLocal will bump)
-        if (this._updateLocalCore !== null) {
+        if (this._updateLocalCore !== null && !this.appending) {
           await this._rotateLocalWriter(this._updateLocalCore)
         }
 
@@ -1563,6 +1565,14 @@ module.exports = class Autobee extends ReadyResource {
 
     // a writer added at the top weight is likely trusted, so its head is a fast-forward candidate
     for (const { key, added, maxWeight } of changed) {
+      if (b4a.equals(key, this.local.key)) {
+        if (added) {
+          this.writers.removalHeads = null
+        } else {
+          const last = batch[batch.length - 1]
+          this.writers.removalHeads ??= [{ key: last.key, length: last.length }]
+        }
+      }
       this.writers.changed(key, added && maxWeight >= this.bootstrapWeight)
     }
   }
@@ -1637,6 +1647,8 @@ module.exports = class Autobee extends ReadyResource {
 
     const links = this.system.getLinks(this.local.key)
     const hash = this.system.hash
+    const admissionHead = this.system.bee.head()
+    const fastForwardsAtLinks = this.stats.fastForwards
 
     // never stamp before anything we link, but record how far our clock lagged
     const now = this._now()
@@ -1654,12 +1666,13 @@ module.exports = class Autobee extends ReadyResource {
     }
 
     const approvals = optimistic ? null : await this._collectApprovals()
+    const writer = this.writers.localWriter
 
     for (let i = 0; i < values.length; i++) {
       const value = values[i]
       const buffer = typeof value === 'string' ? b4a.from(value) : value
       const lnk = i === 0 ? links : []
-      const node = this.writers.appendLocal(
+      const node = writer.append(
         buffer,
         t,
         { start: i, end: values.length - 1 - i },
@@ -1682,11 +1695,31 @@ module.exports = class Autobee extends ReadyResource {
     // a fast-forward can take a drain over before our nodes went in
     while (
       this.stats.fastForwards !== fastForwards &&
-      this.writers.localWriter.queue.includes(last) &&
+      writer.queue.includes(last) &&
       !this.closing
     ) {
       fastForwards = this.stats.fastForwards
       await this._bump(false)
+    }
+
+    if (last === undefined || writer.latestLength >= last.length) return
+
+    const crossed = this.stats.fastForwards !== fastForwardsAtLinks
+
+    if (!this.closing && !writer.isReplayStalled(last, crossed)) return
+
+    if (!this.closing && crossed && writer.isRemoved && !this._interrupting) {
+      const waiting = await writer.needsReplayLinks(last, admissionHead)
+      // a restored grant still has to wait for storage
+      if (!waiting && writer.isRemoved && !writer.stopped) return
+    }
+
+    // flushedLength can count an append in flight; latestLength is stored
+    while (writer.latestLength < last.length) {
+      if (writer.stopped && writer.flushedLength < last.length) {
+        throw this._lastError || new Error('Autobee closed')
+      }
+      await writer.latestSignal.wait()
     }
   }
 
