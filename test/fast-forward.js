@@ -1349,24 +1349,42 @@ test('a head refused before its writer was known is landed on once its grant app
 })
 
 test('a rewind before the grant keeps a queued append pending until replay', async function (t) {
-  await rewindBeforeGrant(t, false)
+  await rewindBeforeGrant(t, 'pending')
 })
 
 test('a rewind before the grant rejects a queued append on close', async function (t) {
-  await rewindBeforeGrant(t, true)
+  await rewindBeforeGrant(t, 'close')
 })
 
-async function rewindBeforeGrant(t, close) {
+test('a rewind to an old removal stays pending when an unrelated writer applies after landing', async function (t) {
+  await rewindBeforeGrant(t, 'regrant')
+  await rewindBeforeGrant(t, 'earlier')
+  await rewindBeforeGrant(t, 'duplicate')
+})
+
+test('a rewind before the grant rejects a queued append interrupted during replay', async function (t) {
+  await rewindBeforeGrant(t, 'interrupt')
+})
+
+async function rewindBeforeGrant(t, mode) {
+  const hasRemoval = mode === 'regrant' || mode === 'earlier' || mode === 'duplicate'
+  const earlier = mode === 'earlier'
+  const duplicate = mode === 'duplicate'
+  const closes = mode === 'close' || duplicate
   const a = await create(t)
   await a.append(encode({ value: 'setup' }))
-  const preGrant = { key: a.local.key, length: a.local.length }
-  const head = a.views()[2]
-  const preGrantHead = { key: head.key, length: head.length }
 
+  const hasNode = (nodes, key) => nodes.some((node) => b4a.equals(node.key, key))
   const applyHeld = Promise.withResolvers()
   const applyGate = Promise.withResolvers()
   let warmed = false
   let armed = false
+  let landed = null
+  let d = null
+  let wakeup = null
+  let removalAt = 0
+  let removalReplayed = false
+  let dAfterRemoval = false
 
   const b = await create(t, a.key, {
     fastForward: false,
@@ -1380,18 +1398,71 @@ async function rewindBeforeGrant(t, close) {
         applyHeld.resolve()
         await applyGate.promise
       }
+      if (earlier && landed !== null) {
+        if (nodes.some((node) => b4a.equals(node.key, a.local.key) && node.length === removalAt)) {
+          removalReplayed = true
+        } else if (hasNode(nodes, d.local.key)) {
+          dAfterRemoval = removalReplayed
+        }
+      }
+      if (mode === 'interrupt' && landed !== null && b.writable && hasNode(nodes, b.local.key)) {
+        host.interrupt('stop')
+      }
       await apply(nodes, view, host)
     }
   })
   b.on('error', (err) => t.fail(err.message))
 
   const c = await create(t, a.key, { fastForward: false })
-  let done = replicate(a, b, c)
-  let landed = null
+  const capture = () => {
+    const { key, length } = a.views()[2]
+    return { coord: { key: a.local.key, length: a.local.length }, head: { key, length } }
+  }
+  let target = hasRemoval ? null : capture()
+  const dApplied = () => (b.writers.get(d.local.key)?.length ?? 0) >= d.local.length
+
+  let connection = null
+  const disconnect = async () => {
+    const closing = connection
+    connection = null
+    if (closing !== null) await within(closing())
+  }
+  const download = async (key, length) => {
+    const core = b.openCore(key)
+    try {
+      await core.ready()
+      await within(core.download({ start: 0, end: length }).done())
+    } finally {
+      await core.close()
+    }
+  }
   const onMoveTo = (to) => (landed = to)
   b.once('move-to', onMoveTo)
+
   try {
+    if (hasRemoval) {
+      d = await create(t, a.key, { fastForward: false })
+      connection = replicate(a, b, d)
+
+      await a.append(encode({ addWriter: d.local.id, weight: 1 }))
+      await a.append(encode({ addWriter: b.local.id, weight: 1 }))
+      const early = earlier ? capture() : null
+      await a.append(encode({ removeWriter: b.local.id }))
+      removalAt = a.local.length
+      target = earlier ? early : capture()
+
+      await waitFor(async () => {
+        const rec = await d.system.get(b.local.key)
+        return b.writers.localWriter.isRemoved && !!rec && rec.isRemoved
+      })
+      await disconnect()
+      await d.append(encode(duplicate ? { removeWriter: b.local.id } : { value: 'noise' }))
+    }
+
+    connection = replicate(a, b, c)
+
     // B first, C last: C becomes writable only after both grants are applied
+    const missingAt = a.local.length
     await a.append(encode({ addWriter: b.local.id, weight: 1 }))
     await a.append(encode({ addWriter: c.local.id, weight: 1 }))
     await waitFor(() => b.writable && c.writable)
@@ -1400,7 +1471,7 @@ async function rewindBeforeGrant(t, close) {
     await c.append(encode({ value: 'first' }))
     await waitFor(() => !a.writers.localWriter.isHead && !b.writers.has(a.local.key))
 
-    b.moveTo(preGrant)
+    b.moveTo(target.coord)
     await waitFor(() => warmed && !b.writers.has(a.local.key))
 
     armed = true
@@ -1414,34 +1485,59 @@ async function rewindBeforeGrant(t, close) {
     )
     await waitFor(() => b.appending && b.writers.nextFastForward() !== null)
 
-    // drop the peer and the cached grant so replay waits for it to come back
-    await within(done())
-    done = null
+    if (mode === 'interrupt') {
+      applyGate.resolve()
+      t.is(await within(appending), 'Apply interrupted', 'the interrupted append rejects')
+      t.is(b.local.length, 0, 'the queued append was not stored')
+      return
+    }
+
+    if (hasRemoval) {
+      // keep A's current view blocks locally so D can apply once A is dropped
+      const aView = a.views()[1]
+      await download(aView.key, aView.length)
+    }
+    await disconnect()
+
+    if (hasRemoval) {
+      connection = replicate(b, d)
+      await download(d.local.key, d.local.length)
+      wakeup = b.wakeup({ key: d.local.key, length: d.local.length })
+      wakeup.catch(() => {})
+      await waitFor(() => b.writers.has(d.local.key))
+      await disconnect()
+    }
+
+    // drop the cached grant block so replay waits for the peer to come back
     const grant = b.openCore(a.local.key)
-    await grant.ready()
     try {
-      await grant.clear(preGrant.length, preGrant.length + 1)
+      await grant.ready()
+      await grant.clear(missingAt, missingAt + 1)
     } finally {
       await grant.close()
     }
 
     applyGate.resolve()
-    await waitFor(() => landed !== null && !b.busy)
+    await waitFor(() => landed !== null && !b.busy && (!hasRemoval || dApplied()))
+    if (wakeup !== null) await within(wakeup)
     t.is(result, null, 'the queued append is still pending without the grant')
 
-    if (close) {
+    if (earlier) {
+      t.ok(dAfterRemoval, 'the old removal replayed after landing before the writer')
+    }
+
+    if (closes) {
       const closing = b.close()
       t.is(await within(appending), 'Autobee closed', 'closing rejects the unpersisted append')
       await within(closing)
     } else {
-      done = replicate(a, b)
-      t.alike(await within(appending), [preGrantHead, 1], 'the append waited for replay')
+      connection = replicate(a, b)
+      t.alike(await within(appending), [target.head, 1], 'the append waited for replay')
     }
   } finally {
     b.removeListener('move-to', onMoveTo)
     applyHeld.resolve()
     applyGate.resolve()
-    if (done) await within(done())
-    await Promise.all([a.close(), b.close(), c.close()])
+    await Promise.all([disconnect(), a.close(), b.close(), c.close(), d && d.close()])
   }
 }

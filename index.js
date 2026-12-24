@@ -1565,6 +1565,14 @@ module.exports = class Autobee extends ReadyResource {
 
     // a writer added at the top weight is likely trusted, so its head is a fast-forward candidate
     for (const { key, added, maxWeight } of changed) {
+      if (b4a.equals(key, this.local.key)) {
+        if (added) {
+          this.writers.removalHeads = null
+        } else {
+          const last = batch[batch.length - 1]
+          this.writers.removalHeads ??= [{ key: last.key, length: last.length }]
+        }
+      }
       this.writers.changed(key, added && maxWeight >= this.bootstrapWeight)
     }
   }
@@ -1639,6 +1647,8 @@ module.exports = class Autobee extends ReadyResource {
 
     const links = this.system.getLinks(this.local.key)
     const hash = this.system.hash
+    const admissionHead = this.system.bee.head()
+    const fastForwardsAtLinks = this.stats.fastForwards
 
     // never stamp before anything we link, but record how far our clock lagged
     const now = this._now()
@@ -1694,7 +1704,16 @@ module.exports = class Autobee extends ReadyResource {
 
     if (last === undefined || writer.latestLength >= last.length) return
 
-    if (!this.closing && !writer.isReplayStalled(last)) return
+    const crossed = this.stats.fastForwards !== fastForwardsAtLinks
+
+    if (!this.closing && !writer.isReplayStalled(last, crossed)) return
+
+    if (!this.closing && crossed && writer.isRemoved && !this._interrupting) {
+      const waiting = await writer.needsReplayLinks(last, admissionHead)
+      const stopped = this.closing || this._interrupting || writer.isClosed
+      // a restored grant still has to wait for storage
+      if (!waiting && writer.isRemoved && !stopped) return
+    }
 
     // flushedLength only covers storage already in flight, latestLength confirms it
     while (writer.latestLength < last.length) {
