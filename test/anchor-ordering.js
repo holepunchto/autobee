@@ -83,7 +83,7 @@ test('anchor - optimistic node linking an anchor sorts after the anchored node',
 })
 
 test('anchor - createAnchor emits an anchor event with the anchored node', async function (t) {
-  t.plan(6)
+  t.plan(7)
 
   async function apply(nodes, view, host) {
     for (const node of nodes) {
@@ -111,4 +111,7 @@ test('anchor - createAnchor emits an anchor event with the anchored node', async
   await a.append(encode({ setup: true }))
   await a.append(encode({ anchor: true }))
   await a.updated()
+
+  const info = await a.system.get(emitted.anchor.key)
+  t.ok(info.isRemoved, 'anchor core is not recorded as a writer')
 })
