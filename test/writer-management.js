@@ -286,6 +286,25 @@ test('writer-management - indexer flag', async function (t) {
   t.is(writerInfo.maxWeight, 2, 'weight has been updated')
 })
 
+test('writer-management - legacy indexer flag', async function (t) {
+  async function apply(nodes, view, host) {
+    for (const node of nodes) {
+      const { add, indexer } = decode(node.value)
+      if (add) await host.addWriter(add, { indexer })
+    }
+  }
+
+  const auto1 = await create(t, { apply })
+  const auto2 = await create(t, auto1.key, { apply })
+  const auto3 = await create(t, auto1.key, { apply })
+
+  await auto1.append(encode({ add: auto2.local.id, indexer: false }))
+  await auto1.append(encode({ add: auto3.local.id, indexer: true }))
+
+  t.is((await auto1.system.get(auto2.local.key)).maxWeight, 1, 'indexer: false adds at weight 1')
+  t.is((await auto1.system.get(auto3.local.key)).maxWeight, 2, 'indexer: true adds at weight 2')
+})
+
 test('writer-management - concurrent remove and write from removed writer', async function (t) {
   const auto1 = await create(t)
   const auto2 = await create(t, auto1.key)
