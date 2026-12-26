@@ -8,6 +8,7 @@ const Hypercore = require('hypercore')
 const Autobee = require('../index.js')
 const FastForward = require('../lib/fast-forward.js')
 const { migrateCore, Remapper, REMAPPED_USER_DATA } = require('../lib/remap.js')
+const { AUTOBEE_VERSION } = require('../lib/constants.js')
 const {
   replicate,
   replicateAsRecovery,
@@ -284,7 +285,7 @@ test('remap fixtures - opening a store with v2 views remaps them', { skip }, asy
     (await f.auto.bee.cores()).some((k) => b4a.equals(k, copy)),
     'reading through the copy'
   )
-  t.is(f.auto.system.version, 4, 'the system claims the remapped generation')
+  t.is(f.auto.system.version, AUTOBEE_VERSION, 'the system claims the remapped generation')
 
   for (const bee of [f.auto.bee, f.auto.system.bee]) {
     const cores = await reachable(f.auto, bee)
@@ -357,7 +358,7 @@ test('remap fixtures - reopening does not remap again', { skip }, async function
   t.teardown(() => closeFixture(f))
 
   t.is(f.events.remap, 0, 'nothing was left to remap')
-  t.is(f.auto.system.version, 4, 'the generation was read back')
+  t.is(f.auto.system.version, AUTOBEE_VERSION, 'the generation was read back')
   t.alike(await mapped(f.auto), keys, 'the mappings were loaded')
   t.is(f.auto._workingBee.context.local.length, length, 'the local view core did not grow')
   t.alike(await history(f.auto.bee), remapped(VIEW.meta.versions))
@@ -664,7 +665,7 @@ test(
 
     t.is(b.events.remap, 0, 'nothing was remapped')
     t.alike(b.auto.system.bee.head(), a.auto.system.bee.head(), 'the store landed on the writer')
-    t.is(b.auto.system.version, 4)
+    t.is(b.auto.system.version, AUTOBEE_VERSION)
     t.ok(b.auto.remapped, 'and counts as remapped')
     t.alike(await entries(b.auto.view), VIEW.meta.versions[VIEW.meta.versions.length - 1])
   }
@@ -703,7 +704,7 @@ test(
     t.teardown(() => closeFixture(f))
 
     t.ok(f.auto.remapped, 'the next boot remaps again')
-    t.is(f.auto.system.version, 4)
+    t.is(f.auto.system.version, AUTOBEE_VERSION)
     t.alike(await mapped(f.auto), keys, 'through the same copies')
   }
 )
@@ -979,7 +980,7 @@ test(
     await settled(f.auto)
 
     t.ok(f.auto.remapped)
-    t.is(f.auto.system.version, 4)
+    t.is(f.auto.system.version, AUTOBEE_VERSION)
     t.is(f.auto.stats.fastForwards, 0, 'nothing landed')
     t.is(f.events.remap, 1)
   }
@@ -1014,7 +1015,7 @@ test(
 
     const again = await openFixture(t, { dir })
     t.ok(again.auto.remapped, 'the next run remaps')
-    t.is(again.auto.system.version, 4)
+    t.is(again.auto.system.version, AUTOBEE_VERSION)
     t.unlike(again.auto.system.view.key, v2, 'the claim does not point at the original')
     t.unlike(again.auto._workingBee.context.core.key, v2, 'nor does the root')
     t.alike(await entries(again.auto.view), VIEW.meta.versions[VIEW.meta.versions.length - 1])
@@ -1386,7 +1387,7 @@ test(
     const again = await openFixture(t, { dir })
     t.teardown(() => closeFixture(again))
     t.ok(again.auto.remapped)
-    t.is(again.auto.system.version, 4)
+    t.is(again.auto.system.version, AUTOBEE_VERSION)
   }
 )
 

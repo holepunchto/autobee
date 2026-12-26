@@ -748,7 +748,11 @@ test('migration - a legacy batch inflates whole when its nodes link their predec
     'the whole batch, not just the head'
   )
   t.is(batch[0].length, 2, 'starts at the first node of the batch')
-  t.alike(batch[0].links, [{ key: other, length: 2 }], 'the real links sit on the start node')
+  t.alike(
+    batch[0].links,
+    [{ key: other, length: 2, weight: 0 }],
+    'the real links sit on the start node'
+  )
 
   // the block before the batch may be missing after a legacy ff
   await core.clear(0)
