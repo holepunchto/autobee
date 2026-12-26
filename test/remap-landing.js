@@ -4,7 +4,7 @@ const fs = require('fs/promises')
 
 const Autobee = require('../index.js')
 const WriterFastForward = require('../lib/fast-forward.js')
-const { MAPPED_AUTOBEE_VERSION } = require('../lib/constants.js')
+const { AUTOBEE_VERSION, MAPPED_AUTOBEE_VERSION } = require('../lib/constants.js')
 const { Remapper } = require('../lib/remap.js')
 const Hypercore = require('hypercore')
 const { apply, encode, recoveryPeers, same, moveTo } = require('./helpers/index.js')
@@ -208,7 +208,7 @@ test('remap landing - peers in lock step land on the writer that remapped', asyn
   t.is(a.stats.fastForwards, 0, 'the writer remapped itself')
 
   for (const peer of [b, c]) {
-    t.is(peer.system.version, MAPPED_AUTOBEE_VERSION)
+    t.is(peer.system.version, AUTOBEE_VERSION)
     t.ok(peer.remapped, 'counts as remapped')
     t.is(peer.stats.fastForwards, 1, 'landed on the writer')
     t.absent(peer._remapper, 'and gave up remapping itself')
@@ -228,7 +228,7 @@ test('remap landing - a room a little ahead of the claim lands on it', async fun
   t.ok(await landed([a, b, c]), 'every peer is on the remapped generation')
 
   for (const peer of [b, c]) {
-    t.is(peer.system.version, MAPPED_AUTOBEE_VERSION)
+    t.is(peer.system.version, AUTOBEE_VERSION)
     t.is(peer.stats.fastForwards, 1, 'landed on the writer')
   }
 
@@ -245,7 +245,7 @@ test('remap landing - a room far ahead of the claim stays where it is', async fu
 
   t.absent(await landed([a, b, c], { ticks: 40 }), 'the claim is too old to land on')
 
-  t.is(a.system.version, MAPPED_AUTOBEE_VERSION)
+  t.is(a.system.version, AUTOBEE_VERSION)
   t.is(a.stats.fastForwards, 0, 'and the writer that remapped never goes back')
 
   for (const peer of [b, c]) {
@@ -664,7 +664,7 @@ test('remap scenarios - the claim wins over old heads posted meanwhile', async f
 
   // and they carry on posting, now on the new generation
   await rounds([a, b, c], 5)
-  for (const peer of [a, b, c]) t.is(peer.system.version, MAPPED_AUTOBEE_VERSION)
+  for (const peer of [a, b, c]) t.is(peer.system.version, AUTOBEE_VERSION)
   t.ok(await same(a, b, c), 'nothing was lost')
 })
 
@@ -690,7 +690,7 @@ test('remap scenarios - a user that remapped itself lands on a later admin remap
 
   connect(t, a.store, b.store)
   t.ok(await until([a.auto, b.auto], () => b.auto.stats.fastForwards > 0), 'the user landed on it')
-  t.is(b.auto.system.version, MAPPED_AUTOBEE_VERSION)
+  t.is(b.auto.system.version, AUTOBEE_VERSION)
   t.is(b.auto.system.flushes, a.auto.system.flushes)
   t.ok(await same(a.auto, b.auto), 'the views agree')
 

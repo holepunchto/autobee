@@ -116,3 +116,20 @@ test('wire compat - system info decodes with and without pending', function (t) 
   t.absent(with_.pending[0], 'tier 1 flag is false')
   t.ok(with_.pending[1], 'tier 2 flag is true')
 })
+
+test('wire compat - system info heads carry a weight from version 5', function (t) {
+  const base = {
+    timestamp: 1,
+    flushes: 2,
+    view: LINK,
+    heads: [{ ...LINK, weight: 2 }],
+    indexers: null
+  }
+
+  const v4 = c.encode(SystemInfo, { ...base, version: 4 })
+  const v5 = c.encode(SystemInfo, { ...base, version: 5 })
+
+  t.alike(c.decode(SystemInfo, v4).heads, [{ ...LINK, weight: 0 }], 'older heads read as weight 0')
+  t.alike(c.decode(SystemInfo, v5).heads, [{ ...LINK, weight: 2 }], 'the weight round-trips')
+  t.is(v5.byteLength, v4.byteLength + 1, 'only the newer version writes it')
+})
