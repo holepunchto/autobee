@@ -167,6 +167,37 @@ Hint that a new writer core is available at `key` with at least `length` entries
 
 Rotate the local writer to a different key. The new writer takes over as the active oplog.
 
+#### `const chain = await db.weightProof([key], [options])`
+
+Describe what backs a writer's weight, as the list of oplog blocks a peer has to read to check it. `key` defaults to the local writer, and `options.weight` to the weight the writer stands at.
+
+```js
+[
+  { key, length }, // the block where a writer approved `key`
+  { key, length }, // the block where that writer was approved itself
+  ...              // and so on, the last one is the bootstrap's
+]
+```
+
+The list is empty for the bootstrap, which needs no approval, and `null` when the writer does not hold the weight or the chain behind it is not there to describe, as after one of its approvers was removed.
+
+#### `const ok = await db.verifyWeightProof(key, weight, chain, [options])`
+
+Check a chain from `weightProof`, and return whether it proves that `key` was granted at least `weight`.
+
+Each block has to carry an approval of the key before it, of `key` itself for the first, for at least `weight`. The chain counts from the first writer along it that your own order stands behind, or from the bootstrap. A writer your order already knows at that weight is answered without reading anything, otherwise the blocks are all fetched at once.
+
+Options:
+
+```js
+{
+  wait: true, // fetch the blocks from peers, false only reads what is stored
+  timeout: 0  // how long to wait for each block, 0 for no limit
+}
+```
+
+The proof says a writer was granted the weight, not that it still holds it: a removal you have not applied yet does not show.
+
 #### `db.setAcking(acking, [options])`
 
 Override acking, which is otherwise driven by `isTrusted`, see Acking. `options.threshold` defaults to the current threshold.
