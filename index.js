@@ -295,6 +295,7 @@ module.exports = class Autobee extends ReadyResource {
       this.local.setEncryption(this._getEncryptionProvider())
       await this._mailbox.refresh()
       this.writers = new ActiveWriters(this)
+      this.writers.undecodable = result.undecodableHeads
     } catch (err) {
       // unblock the guard awaiters (bee preloads, bumps, wakeups, flushes)
       this._bootGuard.destroy(err)
@@ -1572,6 +1573,7 @@ module.exports = class Autobee extends ReadyResource {
       'autobee/previous-drain',
       encoding.encodePreviousDrain({
         timestamp: this.previousDrain,
+        undecodable: this.writers.undecodable,
         heads: this.writers.unappliedHeads()
       })
     )
