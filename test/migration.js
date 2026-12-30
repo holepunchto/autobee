@@ -439,6 +439,33 @@ test('migration - no matching legacy view migrates to an empty view', { skip }, 
 })
 
 test(
+  'migration - a trust lookup made while the migration boots does not hold up the boot',
+  { skip },
+  async function (t) {
+    const state = {}
+    const dir = await t.tmp()
+    await copyFixture(t, 'c', dir)
+
+    const store = new Corestore(dir, { allowBackup: true })
+    const c = makeAutobee(store, state, {
+      legacyViews: ['not-a-view'],
+      isTrusted: async (key, view) => {
+        const entry = await view.get(b4a.from('trusted/' + b4a.toString(key, 'hex')))
+        return entry !== null
+      }
+    })
+    t.teardown(() => c.close())
+
+    await c.ready()
+    const asked = c.isLocalTrusted()
+
+    await c.flush()
+    t.is(state.calls, 1, 'the migration finished')
+    t.is(await asked, false, 'the early lookup is answered from the migrated view')
+  }
+)
+
+test(
   'migration - 1) c migrates, b migrates, c fast-forwards onto b',
   { skip: skipFF },
   async function (t) {

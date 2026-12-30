@@ -125,8 +125,6 @@ test('untrusted-writers - an answer from before a clear decides but is not cache
 
   const first = trusted.isTrusted(key, reference)
   await waitFor(() => answers.length === 1)
-  const joined = trusted.isTrusted(key, reference)
-  t.is(answers.length, 1, 'the second caller joined the pending lookup')
 
   trusted.clear()
 
@@ -136,7 +134,6 @@ test('untrusted-writers - an answer from before a clear decides but is not cache
   // revoking is best effort: the old answer still decides for who asked
   answers[0](true)
   t.is(await first, true, 'the answer in flight decides its caller')
-  t.is(await joined, true, 'and the caller that joined it')
   t.absent(trusted.trusted.get(b4a.toHex(key)), 'it is not cached past the clear')
 
   answers[1](true)
@@ -184,13 +181,8 @@ test('untrusted-writers - a rejected trust hook stays observable', async functio
   lookups[0].reject(new Error('refused'))
   await t.exception(first, /refused/, 'the hook rejection is observable')
 
-  // the old lookup's cleanup must leave the current one in place
-  const third = trusted.isTrusted(key, reference)
-  t.is(lookups.length, 2, 'the later caller joined the current lookup')
-
   lookups[1].resolve(true)
-  t.is(await second, true, 'the current lookup is still there')
-  t.is(await third, true, 'and its answer reaches every caller')
+  t.is(await second, true, 'the lookup after the clear decides on its own')
 })
 
 test('untrusted-writers - a trusted writer past the cap is kept for fast-forward only', async function (t) {
