@@ -622,6 +622,7 @@ module.exports = class Autobee extends ReadyResource {
 
     this._workingBee.move(view)
     this.bee.move(view)
+    this.trusted.clear()
 
     await this.writers.updateLocalState()
 
