@@ -375,3 +375,26 @@ test('optimistic - join, then shutdown, then activity from idle', async function
     t.alike(info, other)
   }
 })
+
+test('optimistic - an undo that re-sorts our own join never reads as unwritable', async function (t) {
+  const auto1 = await create(t)
+  const auto2 = await create(t, auto1.key)
+
+  await auto1.append(encode({ hello: 'world' }))
+  await replicateAndSync(auto1, auto2)
+
+  // concurrent, and the heavier writer sorts first, so auto2 undoes its join to fit it in
+  await auto2.append(encode({ addWriter: auto2.local.id }), { optimistic: true })
+  await auto1.append(encode({ concurrent: true }))
+  t.ok(auto2.writable, 'auto2 joined')
+
+  const undos = auto2.stats.undos
+  const unwritable = []
+  auto2.on('unwritable', () => unwritable.push(auto2.stats.undos))
+
+  await replicateAndSync(auto1, auto2)
+
+  t.ok(auto2.stats.undos > undos, 'the join was undone')
+  t.alike(unwritable, [], 'and put back without a gap')
+  t.ok(auto2.writable, 'auto2 is still writable')
+})

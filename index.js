@@ -943,6 +943,8 @@ module.exports = class Autobee extends ReadyResource {
 
       if (this._interrupting) break
 
+      this.writers._updateWritable({ settled: true })
+
       if (this._needsUpdate) await this._update(changes, false)
       await this._storeBoot()
 
