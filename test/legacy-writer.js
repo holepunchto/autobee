@@ -50,7 +50,7 @@ async function waitFor(fn, ms = 5000) {
 // append a node that links `link`, chosen rather than taken from the system
 function appendLinking(auto, value, link) {
   const links = auto.system.getLinks(auto.local.key)
-  links.push(link)
+  links.push({ key: link.key, length: link.length, weight: 0 })
   auto.writers.appendLocal(
     value,
     Math.max(auto._now(), auto.system.timestamp),
@@ -120,7 +120,7 @@ test('legacy writer - an unadmitted writer cannot admit one by linking it', asyn
     key: x.local.key, // only read by this file's legacyEncodeFor wrapper
     version: encoding.OPLOG_VERSION,
     timestamp: Date.now(),
-    links: [{ key: b.local.key, length: 1 }],
+    links: [{ key: b.local.key, length: 1, weight: 0 }],
     batch: { start: 0, end: 0 },
     views: null,
     trusted: null,

@@ -1,5 +1,6 @@
 const test = require('brittle')
 const { create, replicateAndSync, encode, same } = require('./helpers')
+const encoding = require('../lib/encoding.js')
 
 test('links - dependency arrives before dependent', async function (t) {
   const auto1 = await create(t)
@@ -216,4 +217,32 @@ test('links - writer removed while others link to its entries', async function (
   t.ok(info2.isRemoved, 'auto2 is removed')
   t.ok(auto3.writable, 'auto3 is still writable')
   t.ok(await same(auto1, auto3), 'auto1 and auto3 converge')
+})
+
+test('links - each link carries the weight of the linked writer', async function (t) {
+  const a = await create(t)
+  const b = await create(t, a.key)
+
+  await a.append(encode({ addWriter: b.local.id, weight: 1 }))
+  await a.append(encode({ m: 'approve' }))
+  await replicateAndSync(a, b)
+
+  await b.append(encode({ m: 'b0' }))
+  await replicateAndSync(a, b)
+
+  const fromB = encoding.decodeOplog(await b.local.get(b.local.length - 1))
+  t.alike(
+    fromB.links,
+    [{ key: a.local.key, length: a.local.length, weight: 3 }],
+    'the bootstrap is linked at its weight'
+  )
+
+  await a.append(encode({ m: 'a-links-b' }))
+
+  const fromA = encoding.decodeOplog(await a.local.get(a.local.length - 1))
+  t.alike(
+    fromA.links,
+    [{ key: b.local.key, length: b.local.length, weight: 1 }],
+    'the added writer is linked at its resolved weight'
+  )
 })

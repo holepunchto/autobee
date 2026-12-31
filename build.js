@@ -55,6 +55,42 @@ auto.register({
 })
 
 auto.register({
+  name: 'system-info-v5',
+  fields: [
+    {
+      name: 'timestamp',
+      type: 'uint',
+      required: true
+    },
+    {
+      name: 'flushes',
+      type: 'uint',
+      required: true
+    },
+    {
+      name: 'view',
+      type: '@autobee/link',
+      required: true
+    },
+    {
+      name: 'heads',
+      type: '@autobee/weighted-link',
+      array: true,
+      required: true
+    },
+    {
+      name: 'pending',
+      type: 'bool',
+      array: true
+    },
+    {
+      name: 'hash',
+      type: 'fixed8'
+    }
+  ]
+})
+
+auto.register({
   name: 'system-info',
   versions: [
     {
@@ -73,6 +109,10 @@ auto.register({
     {
       version: 4,
       type: '@autobee/system-info-v3'
+    },
+    {
+      version: 5,
+      type: '@autobee/system-info-v5'
     }
   ]
 })
@@ -205,6 +245,34 @@ auto.register({
     },
     {
       name: 'length',
+      type: 'uint',
+      required: true
+    },
+    {
+      // older formats carry no weight
+      name: 'weight',
+      type: 'uint',
+      constant: 0
+    }
+  ]
+})
+
+auto.register({
+  name: 'weighted-link',
+  compact: true,
+  fields: [
+    {
+      name: 'key',
+      type: 'fixed32',
+      required: true
+    },
+    {
+      name: 'length',
+      type: 'uint',
+      required: true
+    },
+    {
+      name: 'weight',
       type: 'uint',
       required: true
     }
@@ -577,7 +645,7 @@ auto.register({
     },
     {
       name: 'links',
-      type: '@autobee/link',
+      type: '@autobee/weighted-link',
       array: true,
       required: true
     },

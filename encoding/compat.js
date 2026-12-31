@@ -18,6 +18,12 @@ module.exports = function buildAutobaseSchema(schema, DIR) {
         name: 'length',
         type: 'uint',
         required: true
+      },
+      {
+        // read as a link, which carries a weight
+        name: 'weight',
+        type: 'uint',
+        constant: 0
       }
     ]
   })
