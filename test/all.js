@@ -24,6 +24,7 @@ async function runTests() {
   await import('./mailbox.js')
   await import('./migration.js')
   await import('./optimistic-race.js')
+  await import('./pause.js')
   await import('./perf.js')
   await import('./promotions.js')
   await import('./triggers.js')
