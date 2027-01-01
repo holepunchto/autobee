@@ -305,6 +305,44 @@ test('wakeup - previous drain does not skip an unknown optimistic writer', async
   t.ok(info && info.length === auto4.local.length, 'auto4 node applied after reopen')
 })
 
+test('wakeup - nodes we could not decode are tried again after an oplog bump', async function (t) {
+  const dir = await t.tmp()
+
+  const auto1 = await create(t, { storage: dir })
+  const auto2 = await create(t, auto1.key)
+
+  await auto1.append(encode({ addWriter: auto2.local.id, weight: 1 }))
+  await replicateAndSync(auto1, auto2)
+
+  const { decodeOplog, OPLOG_VERSION } = encoding
+  t.teardown(() => Object.assign(encoding, { decodeOplog, OPLOG_VERSION }))
+  encoding.decodeOplog = () => {
+    throw new Error('Unsupported version')
+  }
+
+  const done = replicate(auto1, auto2)
+  await auto2.append(encode({ hello: 'world' }))
+  await waitFor(() => auto1.writers.undecodable.length === 1)
+  await done()
+
+  // announced again, which also moves the last drain past the core
+  auto1._onGroupUpdate({ key: auto2.local.key, length: 1 })
+  await auto1.update()
+  t.is(auto1.writers.undecodable.length, 1, 'still saved once')
+  await auto1.close()
+
+  const restarted = await create(t, { storage: dir })
+  await restarted.update()
+  t.is(restarted.stats.writersOpened, 0, 'not opened again on the same version')
+  await restarted.close()
+
+  Object.assign(encoding, { decodeOplog, OPLOG_VERSION: OPLOG_VERSION + 1 })
+
+  const updated = await create(t, { storage: dir })
+  await updated.update()
+  t.is((await updated.system.get(auto2.local.key)).length, 1, 'applied after the bump')
+})
+
 test('wakeup - handle malicious wakeup', async function (t) {
   const auto1 = await create(t)
   await auto1.append(encode({ hello: 'world' }))
