@@ -14,6 +14,7 @@ const {
   decode,
   encryptionKey,
   waitFor,
+  within,
   caughtUp
 } = require('./helpers')
 
@@ -554,6 +555,47 @@ test('writer-management - setLocal during in-flight drain rotates', async functi
   t.alike(auto2.local.key, newLocal.key, 'local key rotated')
 
   await done()
+})
+
+test('writer-management - setLocal twice with the same key during in-flight drain', async function (t) {
+  const { promise: release, resolve: resolveDrain } = Promise.withResolvers()
+  const { promise: entered, resolve: resolveEntered } = Promise.withResolvers()
+
+  let pause = false
+
+  const auto = await create(t, {
+    update: async () => {
+      if (!pause) return
+      resolveEntered()
+      await release
+    }
+  })
+
+  await auto.append(encode({ init: true }))
+
+  const newLocal = auto.store.get({ name: 'rotate-target' })
+  await newLocal.ready()
+
+  pause = true
+  const appended = auto.append(encode({ hello: 'world' }))
+  await entered
+  await waitFor(() => !auto.appending) // setLocal waits for an ongoing append
+
+  const rotated = new Promise((resolve) => auto.once('rotate-local-writer', resolve))
+
+  await auto.setLocal(newLocal.key)
+  t.unlike(auto.local.key, newLocal.key, 'first setLocal returned before the rotation')
+
+  const second = auto.setLocal(newLocal.key)
+
+  pause = false
+  resolveDrain()
+
+  await appended
+  await rotated
+  t.alike(auto.local.key, newLocal.key, 'local key rotated')
+
+  await t.execution(within(second, 2000), 'second setLocal returned')
 })
 
 test('writer-management - emits writer event on setLocal rotation', async function (t) {
