@@ -9,6 +9,7 @@ const {
   create,
   replicate,
   replicateAndSync,
+  sync,
   encode,
   decode,
   encryptionKey,
@@ -944,4 +945,23 @@ test('writer-management - a writer nobody serves is hinted again on open', async
   await reopened._storeBoot()
 
   t.alike(await pending(reopened), [], 'until it has been behind for too long')
+})
+
+test('writer-management - remote writers get the latest block with the upgrade', async function (t) {
+  const auto1 = await create(t)
+  const auto2 = await create(t, auto1.key)
+
+  t.teardown(replicate(auto1, auto2))
+
+  await auto1.append(encode({ v: 1 }))
+  await sync(auto1, auto2)
+
+  const { stats } = auto2.writers.get(auto1.local.key).core.replicator
+  const requests = stats.wireRequest.tx
+
+  await auto1.append(encode({ v: 2 }))
+  await sync(auto1, auto2)
+
+  // without the flag the block needs a second request after the upgrade
+  t.is(stats.wireRequest.tx - requests, 1, 'one request for upgrade and block')
 })
